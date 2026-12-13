@@ -1,28 +1,34 @@
 # `foundryctl`
 
-Zero-sudo **FoundryVTT** server controller for Linux / Omarchy powered by **rootless Podman**, **Cloudflare Tunnel**, a lightweight **watchdog daemon**, and an **Antigravity (`agy`) Gemini operator**.
+Standalone, zero-sudo **FoundryVTT** server controller for **Linux** (desktop or headless server) powered by **rootless Podman**, **Cloudflare Tunnel**, a lightweight **watchdog daemon**, and an optional **Antigravity (`agy`) Gemini operator**.
+
+No specific desktop environment or distribution is required — `foundryctl` works anywhere rootless Podman and Python 3.12+ are available, while optional desktop integrations degrade gracefully when absent.
 
 ## Highlights
 
-- **Rootless Podman Pod (`foundryctl-pod`)**: Runs `docker.io/felddy/foundryvtt:release` and `docker.io/cloudflare/cloudflared:latest` together in one rootless user pod bound strictly to `127.0.0.1:<port>` (default `30000`) — no `sudo`, no router port-forwarding required.
+- **Rootless Podman Pod (`foundryctl-pod`)**: Runs `docker.io/felddy/foundryvtt:release` and `docker.io/cloudflare/cloudflared:latest` together in one rootless user pod (`--userns=keep-id`) bound strictly to `127.0.0.1:<port>` (default `30000`) — no `sudo`, no router port-forwarding required.
 - **Secret Hygiene**: All secrets (`FOUNDRY_USERNAME`, `FOUNDRY_PASSWORD`, `FOUNDRY_RELEASE_URL`, `FOUNDRY_ADMIN_KEY`, `CLOUDFLARE_TUNNEL_TOKEN`) live atomically in `~/.config/foundryctl/secrets.env` (`0600`) and are passed to Podman strictly via temporary `0600` `--env-file` descriptors (never on CLI `-e` flags visible in `ps`). Logs and error messages are automatically redacted.
 - **Cloudflare Tunnel Modes**:
   - `quick` (default): Zero-config ephemeral `https://<random>.trycloudflare.com` URL parsed directly from `cloudflared` logs.
   - `named`: Stable custom domain (`https://vtt.example.com`) using `CLOUDFLARE_TUNNEL_TOKEN` + `tunnel.hostname`.
   - `none`: Loopback-only local play.
 - **Safe Backups & Restore**: Timestamped `tar.gz` archives with SHA-256 verification, retention pruning, automatic `pre-restore` safety snapshots, and strict tar member validation against path traversal, absolute paths, device nodes, and symlink/hardlink escapes.
-- **Foundry Data Management**: List worlds, set default world in `Config/options.json`, list/install/remove modules and game systems with HTTPS-only validation and zip-slip protection, while respecting Foundry v11+ LevelDB safety.
-- **Watchdog + Antigravity (`agy`) Gemini Operator**: Monitors server/tunnel health, applies deterministic exponential-backoff restarts, sends Omarchy desktop notifications, and optionally escalates exhausted failures to a bounded read-only Gemini diagnosis (`agy -p --output-format json`).
-- **Universal `--json` Contract**: Every subcommand supports `--json` with deterministic schemas and clean exit codes for scripts, AI agents, and the Omarchy bar plugin.
+- **Foundry Data Management**: List worlds, set default world in `Config/options.json`, list/install/remove modules and game systems with HTTPS-only redirect/SSRF validation and zip-slip/zip-bomb protection, while respecting Foundry v11+ LevelDB safety.
+- **Watchdog + Antigravity (`agy`) Gemini Operator**: Monitors server/tunnel health, applies deterministic exponential-backoff restarts, sends optional desktop notifications, and optionally escalates exhausted failures to a bounded read-only Gemini diagnosis (`agy -p --mode=plan --output-format json`).
+- **Universal `--json` Contract**: Every subcommand supports `--json` with deterministic schemas and clean exit codes for scripts, AI agents, and companion UIs.
 
 ## Prerequisites
 
+### Required (Standalone CLI & Headless Servers)
 - **Rootless Podman** (`podman` working as your normal user, with `subuid`/`subgid` configured)
 - **`uv` and Python 3.12+**
-- **Optional**:
-  - `agy` (Antigravity CLI) for the Gemini operator session and automated incident diagnosis
-  - `wl-copy` (`wl-clipboard`) for `foundryctl url --copy` and tray right-click URL copying
-  - **Omarchy** shell (`omarchy`, Hyprland, `omarchy-notification-send`) for the bar plugin and desktop launcher integration
+
+### Optional Desktop & AI Integrations (graceful degradation when absent)
+- **`agy`** (Antigravity CLI) — enables interactive Gemini operator sessions (`foundryctl agent start|open`) and automated incident diagnosis (`foundryctl agent diagnose`).
+- **`wl-copy`** (`wl-clipboard`) — enables `foundryctl url --copy` on Wayland (`foundryctl url` still prints the URL cleanly without it).
+- **`omarchy-launch-tui` / `xdg-terminal-exec`** — used to open a dedicated terminal window for `foundryctl agent start|open`.
+- **`hyprctl`** (Hyprland) — detects and focuses/closes an existing `foundryctl-agent` window instead of opening duplicates.
+- **`omarchy-notification-send`** — delivers desktop alerts when the watchdog exhausts restarts or completes a diagnosis (logged to `watchdog.log` either way).
 
 ## Installation
 
@@ -33,28 +39,21 @@ uv tool install --editable .
 foundryctl init --install-skill
 ```
 
-Optionally install the desktop entry & icon for Omarchy's app launcher (`Super + Space`):
+Optionally install the XDG desktop entry & icon for desktop app launchers:
 
 ```bash
 install -Dm644 share/foundryctl.desktop ~/.local/share/applications/foundryctl.desktop
 install -Dm644 share/foundryctl.svg ~/.local/share/icons/hicolor/scalable/apps/foundryctl.svg
 ```
 
-## Omarchy Bar Plugin (`anansi.foundryctl`)
+## Omarchy Bar Plugin
 
-`foundryctl` ships with a native Omarchy shell tray plugin (`plugin/`) that reads `~/.local/state/foundryctl/state.json` and drives the CLI directly:
+Looking for a tray widget for **Omarchy**? The companion Omarchy bar plugin lives in its own dedicated repository: **[`damiaojr/omarchy-foundryctl`](https://github.com/damiaojr/omarchy-foundryctl)**.
 
-- **Tray D20 status icon**: Color-coded live state (running, starting, degraded, error, stopped) with **right-click to copy the active invite URL** immediately.
-- **`PopupCard` controls**:
-  - **Server**: Start / Stop / Restart
-  - **Watchdog**: Start / Stop background supervisor
-  - **Gemini Agent**: Start / Stop / Open operator terminal
-  - **Quick Actions**: Copy URL, Open in Browser, Quick Backup
-
-Install and add it to the Omarchy bar tray:
+It adds a color-coded D20 tray icon (right-click to copy the invite URL) and a `PopupCard` with quick Server, Watchdog, Gemini Agent, URL, Browser, and Backup controls backed by `foundryctl`:
 
 ```bash
-./plugin/install-plugin.sh
+omarchy plugin add https://github.com/damiaojr/omarchy-foundryctl --enable
 omarchy bar put anansi.foundryctl --section tray
 ```
 
@@ -132,7 +131,6 @@ Every command accepts `--json` (either before or after the subcommand):
 ```bash
 uv sync
 uv run pytest -v
-node --test plugin/tests/test_plugin.mjs
 ```
 
-All Python tests are hermetic using temporary `XDG_*` directories and mocked Podman/HTTP/`agy`/`hyprctl` interfaces, and the plugin suite verifies QML state/URL helper logic independently.
+All tests are hermetic using temporary `XDG_*` directories and mocked Podman/HTTP/`agy`/`hyprctl` interfaces.
