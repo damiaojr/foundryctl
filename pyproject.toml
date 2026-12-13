@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "foundryctl"
+version = "0.1.0"
+description = "Rootless Podman + Cloudflare Tunnel controller, watchdog, and Antigravity Gemini operator for FoundryVTT on Linux/Omarchy"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+authors = [
+  { name = "damiaojr" },
+]
+keywords = ["foundryvtt", "podman", "cloudflare", "omarchy", "cli", "dnd"]
+dependencies = [
+  "typer>=0.12",
+  "rich>=13.7",
+  "pydantic>=2.7",
+]
+
+[project.scripts]
+foundryctl = "foundryctl.cli:app"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/foundryctl"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/foundryctl/data/SKILL.md" = "foundryctl/data/SKILL.md"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

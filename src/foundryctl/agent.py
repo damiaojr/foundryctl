@@ -1,0 +1,567 @@
+"""Antigravity (agy) Gemini operator lifecycle and bounded read-only diagnostics."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from foundryctl.errors import AgentError
+from foundryctl.models import AgentState, AgentStatus, AppConfig
+from foundryctl.paths import FoundryPaths, atomic_write_json, get_paths, utc_now_iso
+from foundryctl.secrets import load_secrets, redact, redact_data
+
+OPERATOR_PROMPT = (
+    "You are the dedicated FoundryVTT operator for this Dungeon Master. "
+    "Use the `foundryctl` skill, inspect `foundryctl status --json` first, "
+    "summarize server/tunnel/backup readiness concisely, and stand by to help "
+    "manage worlds, modules, backups, and troubleshooting."
+)
+VALID_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
+SAFE_MODEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,127}$")
+MAX_DIAG_CONTEXT_BYTES = 16 * 1024
+AGENT_CMDLINE_HINTS = (
+    "agy",
+    "foundryctl-agent",
+    "omarchy-launch-tui",
+    "xdg-terminal-exec",
+    "ghostty",
+    "alacritty",
+    "kitty",
+    "foot",
+    "wezterm",
+)
+
+
+def _read_proc_cmdline(pid: int) -> str | None:
+    """Read /proc/<pid>/cmdline on Linux, returning None if unavailable."""
+    proc_file = Path(f"/proc/{pid}/cmdline")
+    try:
+        raw = proc_file.read_bytes()
+    except OSError:
+        return None
+    if not raw:
+        return ""
+    return raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+
+
+def is_pid_alive(
+    pid: int | None,
+    *,
+    expected_cmdline_substrings: tuple[str, ...] | None = None,
+) -> bool:
+    """Return True if *pid* is alive and (when readable) its /proc/<pid>/cmdline matches expected tokens."""
+    if pid is None or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+    if expected_cmdline_substrings:
+        cmdline = _read_proc_cmdline(pid)
+        if cmdline is not None:
+            lower_cmd = cmdline.lower()
+            if not any(token.lower() in lower_cmd for token in expected_cmdline_substrings):
+                return False
+    return True
+
+
+def _validate_model_arg(model: str | None) -> str | None:
+    if model is None:
+        return None
+    cleaned = model.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("-") or not SAFE_MODEL_RE.match(cleaned):
+        raise AgentError(f"Invalid --model value: {model!r}")
+    return cleaned
+
+
+def _validate_effort_arg(effort: str | None) -> str | None:
+    if effort is None:
+        return None
+    cleaned = effort.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned.startswith("-") or cleaned not in VALID_EFFORTS:
+        raise AgentError(f"Invalid --effort value {effort!r}. Allowed: {', '.join(sorted(VALID_EFFORTS))}")
+    return cleaned
+
+
+def load_agent_state(paths: FoundryPaths | None = None) -> AgentState:
+    p = paths or get_paths()
+    if not p.agent_state_file.exists():
+        return AgentState()
+    try:
+        raw = json.loads(p.agent_state_file.read_text(encoding="utf-8"))
+        return AgentState.model_validate(raw)
+    except Exception:
+        return AgentState()
+
+
+def save_agent_state(state: AgentState, paths: FoundryPaths | None = None) -> None:
+    p = paths or get_paths()
+    p.ensure_dirs()
+    atomic_write_json(p.agent_state_file, state.model_dump(), mode=0o644)
+
+
+def find_agent_window_info(window_title: str = "foundryctl-agent") -> tuple[str | None, int | None]:
+    """Query Hyprland for an open foundryctl agent window, returning (address, pid)."""
+    hyprctl = shutil.which("hyprctl")
+    if not hyprctl:
+        return None, None
+    try:
+        proc = subprocess.run(
+            [hyprctl, "clients", "-j"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None, None
+    if proc.returncode != 0:
+        return None, None
+    try:
+        clients = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None, None
+    if not isinstance(clients, list):
+        return None, None
+
+    expected_app_id = f"org.omarchy.{window_title}"
+    for client in clients:
+        if not isinstance(client, dict):
+            continue
+        title = str(client.get("title") or "")
+        init_title = str(client.get("initialTitle") or "")
+        cls = str(client.get("class") or "")
+        if title == window_title or init_title == window_title or cls == expected_app_id:
+            addr = client.get("address")
+            raw_pid = client.get("pid")
+            win_pid = int(raw_pid) if isinstance(raw_pid, int) and raw_pid > 0 else None
+            if isinstance(addr, str) and addr:
+                return addr, win_pid
+    return None, None
+
+
+def find_agent_window(window_title: str = "foundryctl-agent") -> str | None:
+    """Query Hyprland for an open foundryctl agent terminal window address."""
+    addr, _ = find_agent_window_info(window_title)
+    return addr
+
+
+def focus_agent_window(address: str) -> bool:
+    """Focus a Hyprland window by address."""
+    hyprctl = shutil.which("hyprctl")
+    if not hyprctl or not address:
+        return False
+    try:
+        proc = subprocess.run(
+            [hyprctl, "dispatch", "focuswindow", f"address:{address}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _close_agent_window(address: str) -> bool:
+    hyprctl = shutil.which("hyprctl")
+    if not hyprctl or not address:
+        return False
+    try:
+        proc = subprocess.run(
+            [hyprctl, "dispatch", "closewindow", f"address:{address}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def get_agent_status(cfg: AppConfig, paths: FoundryPaths | None = None) -> AgentStatus:
+    """Return live AgentStatus combining persisted agent.json, PID liveness, and Hyprland window check."""
+    p = paths or get_paths()
+    state = load_agent_state(p)
+    win_addr, win_pid = find_agent_window_info(cfg.agent.window_title)
+    effective_pid = win_pid if win_pid is not None else state.pid
+    pid_alive = is_pid_alive(effective_pid, expected_cmdline_substrings=AGENT_CMDLINE_HINTS)
+    active = bool(win_addr or pid_alive)
+
+    last_diag_at = state.last_diagnosis_at
+    last_diag_summary = state.last_diagnosis_summary
+    if p.last_diagnosis_file.exists():
+        try:
+            diag_data = json.loads(p.last_diagnosis_file.read_text(encoding="utf-8"))
+            if isinstance(diag_data, dict):
+                last_diag_at = diag_data.get("diagnosed_at") or last_diag_at
+                last_diag_summary = diag_data.get("summary") or last_diag_summary
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    return AgentStatus(
+        active=active,
+        pid=effective_pid if (pid_alive or win_pid is not None) else None,
+        window_address=win_addr,
+        conversation_id=state.conversation_id,
+        escalation_enabled=bool(state.escalation_enabled or cfg.agent.escalation_enabled),
+        last_diagnosis_at=last_diag_at,
+        last_diagnosis_summary=last_diag_summary,
+    )
+
+
+def _build_terminal_command(
+    window_title: str,
+    agy_cmd: list[str],
+) -> list[str]:
+    omarchy_tui = shutil.which("omarchy-launch-tui")
+    if omarchy_tui:
+        return [
+            omarchy_tui,
+            f"--app-id=org.omarchy.{window_title}",
+            f"--title={window_title}",
+            *agy_cmd,
+        ]
+    xdg_term = shutil.which("xdg-terminal-exec")
+    if xdg_term:
+        return [
+            xdg_term,
+            f"--app-id=org.omarchy.{window_title}",
+            f"--title={window_title}",
+            "--",
+            *agy_cmd,
+        ]
+    raise AgentError(
+        "No terminal launcher (`omarchy-launch-tui` or `xdg-terminal-exec`) found in PATH."
+    )
+
+
+def start_agent(
+    cfg: AppConfig,
+    paths: FoundryPaths | None = None,
+    *,
+    model: str | None = None,
+    effort: str | None = None,
+    window_poll_timeout: float = 2.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Start (or focus existing) Antigravity Gemini FoundryVTT operator terminal."""
+    p = paths or get_paths()
+    p.ensure_dirs()
+    agy_bin = shutil.which("agy")
+    if not agy_bin:
+        raise AgentError("`agy` (Antigravity CLI) not found in PATH.")
+
+    state = load_agent_state(p)
+    state.escalation_enabled = True
+    chosen_model = _validate_model_arg(model or cfg.agent.model)
+    chosen_effort = _validate_effort_arg(effort or cfg.agent.effort)
+
+    # Check if window already exists in Hyprland
+    existing_win, existing_win_pid = find_agent_window_info(cfg.agent.window_title)
+    if existing_win:
+        focus_agent_window(existing_win)
+        state.active = True
+        state.window_address = existing_win
+        if existing_win_pid is not None:
+            state.pid = existing_win_pid
+        save_agent_state(state, p)
+        return {
+            "action": "focused",
+            "active": True,
+            "pid": state.pid,
+            "window_address": existing_win,
+            "escalation_enabled": True,
+        }
+
+    # Check if tracked PID is already running
+    if is_pid_alive(state.pid, expected_cmdline_substrings=AGENT_CMDLINE_HINTS):
+        state.active = True
+        save_agent_state(state, p)
+        return {
+            "action": "already_running",
+            "active": True,
+            "pid": state.pid,
+            "window_address": state.window_address,
+            "escalation_enabled": True,
+        }
+
+    agy_cmd = [agy_bin, "-i", OPERATOR_PROMPT]
+    if chosen_model:
+        agy_cmd.append(f"--model={chosen_model}")
+    if chosen_effort:
+        agy_cmd.append(f"--effort={chosen_effort}")
+
+    launch_cmd = _build_terminal_command(cfg.agent.window_title, agy_cmd)
+    try:
+        proc = subprocess.Popen(
+            launch_cmd,
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        raise AgentError(f"Failed to launch operator terminal: {exc}") from exc
+
+    # Poll briefly for Wayland compositor window + real PID (handles uwsm-app / launcher wrappers)
+    win_addr: str | None = None
+    win_pid: int | None = None
+    wrapper_rc: int | None = None
+    deadline = time.monotonic() + max(0.0, window_poll_timeout)
+    while True:
+        rc = proc.poll() if hasattr(proc, "poll") else None
+        if rc is not None:
+            wrapper_rc = rc
+            if rc != 0:
+                raise AgentError(f"Operator terminal launcher failed with exit code {rc}.")
+        win_addr, win_pid = find_agent_window_info(cfg.agent.window_title)
+        if win_addr is not None:
+            break
+        if time.monotonic() >= deadline:
+            break
+        sleep_fn(0.2)
+
+    # Prefer compositor-reported window PID; avoid storing a dead wrapper PID
+    tracked_pid: int | None
+    if win_pid is not None:
+        tracked_pid = win_pid
+    elif wrapper_rc is None:
+        tracked_pid = proc.pid
+    else:
+        tracked_pid = None
+
+    state.active = bool(win_addr or tracked_pid is not None)
+    state.pid = tracked_pid
+    state.model = chosen_model
+    state.effort = chosen_effort
+    state.started_at = utc_now_iso()
+    state.window_address = win_addr
+    save_agent_state(state, p)
+    return {
+        "action": "started",
+        "active": state.active,
+        "pid": tracked_pid,
+        "window_address": win_addr,
+        "escalation_enabled": True,
+    }
+
+
+def open_agent(
+    cfg: AppConfig,
+    paths: FoundryPaths | None = None,
+    *,
+    model: str | None = None,
+    effort: str | None = None,
+) -> dict[str, Any]:
+    """Focus the existing operator Hyprland window if open, otherwise start it."""
+    p = paths or get_paths()
+    existing_win, existing_win_pid = find_agent_window_info(cfg.agent.window_title)
+    if existing_win:
+        focus_agent_window(existing_win)
+        state = load_agent_state(p)
+        state.active = True
+        state.window_address = existing_win
+        if existing_win_pid is not None:
+            state.pid = existing_win_pid
+        save_agent_state(state, p)
+        return {
+            "action": "focused",
+            "active": True,
+            "pid": state.pid,
+            "window_address": existing_win,
+            "escalation_enabled": state.escalation_enabled,
+        }
+    return start_agent(cfg, p, model=model, effort=effort)
+
+
+def stop_agent(cfg: AppConfig, paths: FoundryPaths | None = None) -> dict[str, Any]:
+    """Disable watchdog escalation and cleanly terminate the operator session."""
+    p = paths or get_paths()
+    state = load_agent_state(p)
+    stopped_pid = False
+    closed_window = False
+
+    win_addr, win_pid = find_agent_window_info(cfg.agent.window_title)
+    target_pid = win_pid if win_pid is not None else state.pid
+
+    if is_pid_alive(target_pid, expected_cmdline_substrings=AGENT_CMDLINE_HINTS):
+        assert target_pid is not None
+        try:
+            os.killpg(target_pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                os.kill(target_pid, signal.SIGTERM)
+            except OSError:
+                pass
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and is_pid_alive(
+            target_pid, expected_cmdline_substrings=AGENT_CMDLINE_HINTS
+        ):
+            time.sleep(0.1)
+        if is_pid_alive(target_pid, expected_cmdline_substrings=AGENT_CMDLINE_HINTS):
+            try:
+                os.killpg(target_pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    os.kill(target_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        stopped_pid = True
+
+    effective_win = win_addr or state.window_address
+    if effective_win:
+        closed_window = _close_agent_window(effective_win)
+
+    state.active = False
+    state.pid = None
+    state.window_address = None
+    state.escalation_enabled = False
+    save_agent_state(state, p)
+    return {
+        "stopped": True,
+        "stopped_pid": stopped_pid,
+        "closed_window": closed_window,
+        "escalation_enabled": False,
+    }
+
+
+def _extract_diagnosis_fields(raw_stdout: str) -> tuple[str, str | None, Any]:
+    """Parse `agy -p --output-format json` output robustly."""
+    text = raw_stdout.strip()
+    if not text:
+        return "Agent returned an empty diagnostic response.", None, None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return text[:1500], None, text
+
+    if isinstance(parsed, dict):
+        conv_id = parsed.get("conversation_id") or parsed.get("conversationId") or parsed.get("session_id")
+        for key in ("summary", "result", "response", "text", "output", "message"):
+            val = parsed.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:1500], (str(conv_id) if conv_id else None), parsed
+        return json.dumps(parsed)[:1500], (str(conv_id) if conv_id else None), parsed
+    return str(parsed)[:1500], None, parsed
+
+
+def _cap_diagnostic_context(context: dict[str, Any]) -> dict[str, Any]:
+    """Bound log fields and total serialized context size to <= MAX_DIAG_CONTEXT_BYTES."""
+    capped = dict(context)
+    for log_key, limit in (("server_logs", 6000), ("tunnel_logs", 4000)):
+        val = capped.get(log_key)
+        if isinstance(val, str) and len(val) > limit:
+            capped[log_key] = "[...truncated...]\n" + val[-limit:]
+    serialized = json.dumps(capped, indent=2)
+    if len(serialized.encode("utf-8")) <= MAX_DIAG_CONTEXT_BYTES:
+        return capped
+    # Trim logs further if combined JSON still exceeds cap
+    for log_key in ("server_logs", "tunnel_logs"):
+        if isinstance(capped.get(log_key), str):
+            capped[log_key] = capped[log_key][-1500:]
+    return capped
+
+
+def diagnose(
+    cfg: AppConfig,
+    paths: FoundryPaths | None = None,
+    *,
+    reason: str | None = None,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run a bounded read-only Gemini diagnosis via `agy -p --mode=plan --output-format json`."""
+    p = paths or get_paths()
+    p.ensure_dirs()
+    agy_bin = shutil.which("agy")
+    if not agy_bin:
+        raise AgentError("`agy` (Antigravity CLI) not found in PATH.")
+
+    secrets = load_secrets(p)
+    # Redact all secret fields BEFORE json.dumps so JSON-escaped values are never emitted
+    scrubbed_ctx = redact_data(_cap_diagnostic_context(context or {}), secrets)
+    safe_context = redact(json.dumps(scrubbed_ctx, indent=2), secrets)
+    if len(safe_context.encode("utf-8")) > MAX_DIAG_CONTEXT_BYTES:
+        safe_context = safe_context[:MAX_DIAG_CONTEXT_BYTES] + "\n...[truncated]"
+    reason_text = redact(reason or "Operator-requested health diagnosis", secrets)
+    prompt = (
+        "You are performing a READ-ONLY incident diagnosis for FoundryVTT managed by `foundryctl`.\n"
+        "Do NOT modify files or restart containers. Identify the most likely root cause and "
+        "provide 2-4 concise, actionable recovery steps for the Dungeon Master.\n\n"
+        f"Incident reason: {reason_text}\n\n"
+        f"Diagnostic snapshot (redacted):\n{safe_context}\n"
+    )
+
+    timeout_s = cfg.agent.diagnose_timeout_seconds
+    chosen_model = _validate_model_arg(cfg.agent.model)
+    chosen_effort = _validate_effort_arg(cfg.agent.effort)
+    cmd = [
+        agy_bin,
+        "-p",
+        prompt,
+        "--mode=plan",
+        "--output-format",
+        "json",
+        "--print-timeout",
+        f"{timeout_s}s",
+    ]
+    if chosen_model:
+        cmd.append(f"--model={chosen_model}")
+    if chosen_effort:
+        cmd.append(f"--effort={chosen_effort}")
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(p.state_dir),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s + 15,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AgentError(f"`agy` diagnosis timed out after {timeout_s}s.") from exc
+    except OSError as exc:
+        raise AgentError(f"Failed to invoke `agy`: {exc}") from exc
+
+    if proc.returncode != 0:
+        err = redact((proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip(), secrets)
+        raise AgentError(f"`agy` diagnosis failed: {err}")
+
+    safe_stdout = redact(proc.stdout, secrets)
+    summary, conv_id, raw_parsed = _extract_diagnosis_fields(safe_stdout)
+    summary = redact(summary, secrets)
+    diagnosed_at = utc_now_iso()
+
+    record = {
+        "diagnosed_at": diagnosed_at,
+        "reason": reason_text,
+        "summary": summary,
+        "conversation_id": conv_id,
+        "raw": redact_data(raw_parsed, secrets),
+    }
+    atomic_write_json(p.last_diagnosis_file, record, mode=0o644)
+
+    state = load_agent_state(p)
+    state.last_diagnosis_at = diagnosed_at
+    state.last_diagnosis_summary = summary
+    if conv_id:
+        state.conversation_id = conv_id
+    save_agent_state(state, p)
+    return record

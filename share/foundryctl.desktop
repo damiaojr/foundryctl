@@ -1,0 +1,18 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=FoundryVTT Control
+Name[pt_BR]=Controle do FoundryVTT
+Name[da]=FoundryVTT Kontrol
+GenericName=FoundryVTT Operator
+GenericName[pt_BR]=Operador do FoundryVTT
+GenericName[da]=FoundryVTT Operatør
+Comment=Open the FoundryVTT Gemini operator and server controller
+Comment[pt_BR]=Abrir o operador Gemini e controlador do servidor FoundryVTT
+Comment[da]=Åbn FoundryVTT Gemini-operatør og serverstyring
+Exec=foundryctl agent open
+Icon=foundryctl
+Terminal=false
+Categories=Game;Utility;
+Keywords=FoundryVTT;VTT;DnD;RPG;Server;Podman;Cloudflare;
+StartupNotify=false

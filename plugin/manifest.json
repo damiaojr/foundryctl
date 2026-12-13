@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "anansi.foundryctl",
+  "name": "FoundryVTT Control",
+  "version": "0.1.0",
+  "author": "anansi",
+  "description": "Control a local Podman FoundryVTT server, Cloudflare tunnel, watchdog, and Gemini operator agent",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "FoundryVTT Control",
+    "description": "Control a local Podman FoundryVTT server, Cloudflare tunnel, watchdog, and Gemini operator agent",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "tray"
+  }
+}
