@@ -15,10 +15,20 @@ Zero-sudo **FoundryVTT** server controller for Linux / Omarchy powered by **root
 - **Watchdog + Antigravity (`agy`) Gemini Operator**: Monitors server/tunnel health, applies deterministic exponential-backoff restarts, sends Omarchy desktop notifications, and optionally escalates exhausted failures to a bounded read-only Gemini diagnosis (`agy -p --output-format json`).
 - **Universal `--json` Contract**: Every subcommand supports `--json` with deterministic schemas and clean exit codes for scripts, AI agents, and the Omarchy bar plugin.
 
+## Prerequisites
+
+- **Rootless Podman** (`podman` working as your normal user, with `subuid`/`subgid` configured)
+- **`uv` and Python 3.12+**
+- **Optional**:
+  - `agy` (Antigravity CLI) for the Gemini operator session and automated incident diagnosis
+  - `wl-copy` (`wl-clipboard`) for `foundryctl url --copy` and tray right-click URL copying
+  - **Omarchy** shell (`omarchy`, Hyprland, `omarchy-notification-send`) for the bar plugin and desktop launcher integration
+
 ## Installation
 
 ```bash
-cd /home/anansi/Work/foundryctl
+git clone https://github.com/damiaojr/foundryctl.git
+cd foundryctl
 uv tool install --editable .
 foundryctl init --install-skill
 ```
@@ -28,6 +38,24 @@ Optionally install the desktop entry & icon for Omarchy's app launcher (`Super +
 ```bash
 install -Dm644 share/foundryctl.desktop ~/.local/share/applications/foundryctl.desktop
 install -Dm644 share/foundryctl.svg ~/.local/share/icons/hicolor/scalable/apps/foundryctl.svg
+```
+
+## Omarchy Bar Plugin (`anansi.foundryctl`)
+
+`foundryctl` ships with a native Omarchy shell tray plugin (`plugin/`) that reads `~/.local/state/foundryctl/state.json` and drives the CLI directly:
+
+- **Tray D20 status icon**: Color-coded live state (running, starting, degraded, error, stopped) with **right-click to copy the active invite URL** immediately.
+- **`PopupCard` controls**:
+  - **Server**: Start / Stop / Restart
+  - **Watchdog**: Start / Stop background supervisor
+  - **Gemini Agent**: Start / Stop / Open operator terminal
+  - **Quick Actions**: Copy URL, Open in Browser, Quick Backup
+
+Install and add it to the Omarchy bar tray:
+
+```bash
+./plugin/install-plugin.sh
+omarchy bar put anansi.foundryctl --section tray
 ```
 
 ## Quick Start
@@ -104,6 +132,7 @@ Every command accepts `--json` (either before or after the subcommand):
 ```bash
 uv sync
 uv run pytest -v
+node --test plugin/tests/test_plugin.mjs
 ```
 
-All tests are hermetic using temporary `XDG_*` directories and mocked Podman/HTTP/`agy`/`hyprctl` interfaces.
+All Python tests are hermetic using temporary `XDG_*` directories and mocked Podman/HTTP/`agy`/`hyprctl` interfaces, and the plugin suite verifies QML state/URL helper logic independently.
