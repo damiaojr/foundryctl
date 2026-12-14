@@ -13,7 +13,7 @@ No specific desktop environment or distribution is required — `foundryctl` wor
   - `named`: Stable custom domain (`https://vtt.example.com`) using `CLOUDFLARE_TUNNEL_TOKEN` + `tunnel.hostname`.
   - `none`: Loopback-only local play.
 - **Safe Backups & Restore**: Timestamped `tar.gz` archives with SHA-256 verification, retention pruning, automatic `pre-restore` safety snapshots, and strict tar member validation against path traversal, absolute paths, device nodes, and symlink/hardlink escapes.
-- **Foundry Data Management**: List worlds, set default world in `Config/options.json`, list/install/remove modules and game systems with HTTPS-only redirect/SSRF validation and zip-slip/zip-bomb protection, while respecting Foundry v11+ LevelDB safety.
+- **Foundry Data Management**: List/create worlds, set default world in `Config/options.json`, list/install/update/remove modules and game systems with HTTPS-only redirect/SSRF validation, downgrade-safe version checks, automatic `pre-update` backups, and zip-slip/zip-bomb protection, while respecting Foundry v11+ LevelDB safety.
 - **Watchdog + Antigravity (`agy`) Gemini Operator**: Monitors server/tunnel health, applies deterministic exponential-backoff restarts, sends optional desktop notifications, and optionally escalates exhausted failures to a bounded read-only Gemini diagnosis (`agy -p --mode=plan --output-format json`).
 - **Universal `--json` Contract**: Every subcommand supports `--json` with deterministic schemas and clean exit codes for scripts, AI agents, and companion UIs.
 
@@ -121,7 +121,7 @@ Every command accepts `--json` (either before or after the subcommand):
 - **Config & Secrets**: `config show|get|set|validate`, `secrets status|set|unset`
 - **Server & Tunnel**: `start`, `stop`, `restart`, `url [--copy] [--local]`, `logs [--service server|tunnel] [--tail N]`
 - **Backups**: `backup create [--label NAME]`, `backup list`, `backup restore <id>`
-- **Foundry Content**: `worlds list|set-default`, `modules list|install|remove|enable|disable`, `systems list|install|remove`
+- **Foundry Content**: `worlds list|create|set-default`, `modules list|install|update|remove|enable|disable`, `systems list|install|update|remove`
 - **Watchdog**: `watchdog start|stop|status|run`
 - **Gemini Operator**: `agent start|open|stop|status|diagnose`
 - **Skill**: `skill install|path|print`

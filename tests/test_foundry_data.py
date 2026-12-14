@@ -10,9 +10,11 @@ from typing import Any
 
 import pytest
 
+from foundryctl.backups import list_backups
 from foundryctl.errors import DataError
 from foundryctl.foundry_data import (
     _SafeHTTPSRedirectHandler,
+    create_world,
     install_package,
     list_modules,
     list_systems,
@@ -20,8 +22,10 @@ from foundryctl.foundry_data import (
     remove_package,
     set_default_world,
     set_module_enabled,
+    update_packages,
     validate_and_extract_zip,
 )
+from foundryctl.models import AppConfig
 from foundryctl.paths import FoundryPaths
 
 
@@ -238,3 +242,365 @@ def test_redirect_downgrade_ssrf_world_id_validation_and_streamed_zip_bomb(
             )
     finally:
         zipfile.ZipFile.open = orig_open  # type: ignore[method-assign]
+
+
+def test_create_world_happy_path_options_and_rejections(isolated_xdg: FoundryPaths) -> None:
+    # Install a dnd5e system manifest so create_world reads its version
+    sys_dir = isolated_xdg.data_dir / "Data" / "systems" / "dnd5e"
+    sys_dir.mkdir(parents=True)
+    (sys_dir / "system.json").write_text(
+        json.dumps({"id": "dnd5e", "title": "D&D 5e", "version": "4.2.1"}),
+        encoding="utf-8",
+    )
+
+    # Seed running Foundry version in state.json to verify auto-detection
+    isolated_xdg.state_file.write_text(
+        json.dumps({"server": {"foundry_version": "13.342"}}),
+        encoding="utf-8",
+    )
+
+    # Happy path with --set-default
+    res = create_world(
+        "curse-of-strahd",
+        title="Curse of Strahd",
+        system="dnd5e",
+        description="Gothic horror in Barovia",
+        set_default=True,
+        paths=isolated_xdg,
+    )
+    assert res["ok"] is True
+    assert res["default_set"] is True
+    assert res["world"]["id"] == "curse-of-strahd"
+    assert res["world"]["is_default"] is True
+
+    world_dir = isolated_xdg.data_dir / "Data" / "worlds" / "curse-of-strahd"
+    assert world_dir.is_dir()
+    # Must NOT create fake LevelDB directories
+    assert not (world_dir / "data").exists()
+
+    manifest = json.loads((world_dir / "world.json").read_text(encoding="utf-8"))
+    assert manifest == {
+        "id": "curse-of-strahd",
+        "title": "Curse of Strahd",
+        "description": "Gothic horror in Barovia",
+        "system": "dnd5e",
+        "systemVersion": "4.2.1",
+        "coreVersion": "13.342",
+        "compatibility": {"minimum": "13", "verified": "13.342"},
+        "version": "1.0.0",
+    }
+
+    # Duplicate world rejected
+    with pytest.raises(DataError, match="already exists"):
+        create_world("curse-of-strahd", title="Duplicate", system="dnd5e", paths=isolated_xdg)
+
+    # Missing system rejected by default
+    with pytest.raises(DataError, match="not installed"):
+        create_world("pathfinder-game", title="PF2e", system="pf2e", paths=isolated_xdg)
+
+    # --allow-missing-system + explicit core_version
+    isolated_xdg.state_file.unlink()
+    res_missing = create_world(
+        "pf2e_campaign",
+        title="Abomination Vaults",
+        system="pf2e",
+        allow_missing_system=True,
+        paths=isolated_xdg,
+    )
+    assert res_missing["ok"] is True
+    assert res_missing["default_set"] is False
+    pf_manifest = json.loads(
+        (isolated_xdg.data_dir / "Data" / "worlds" / "pf2e_campaign" / "world.json").read_text(encoding="utf-8")
+    )
+    assert pf_manifest["systemVersion"] == ""
+    assert pf_manifest["coreVersion"] == "14"
+    assert pf_manifest["compatibility"] == {"minimum": "14", "verified": "14"}
+
+    # Unsafe / invalid world IDs, invalid --core-version, and empty title rejected
+    for bad_id in ("../escape", "bad/slash", "-leading-dash", "UpperCase", "has.dot"):
+        with pytest.raises(DataError, match="Invalid world ID"):
+            create_world(bad_id, title="Bad", system="dnd5e", paths=isolated_xdg)
+    with pytest.raises(DataError, match="non-empty"):
+        create_world("valid-slug", title="   ", system="dnd5e", paths=isolated_xdg)
+    with pytest.raises(DataError, match="Invalid --core-version"):
+        create_world("bad-core", title="Bad Core", system="dnd5e", core_version="v14-alpha", paths=isolated_xdg)
+
+    # Corrupt Config/options.json with set_default=True fails cleanly WITHOUT leaving stray world_dir
+    opt_file = isolated_xdg.data_dir / "Config" / "options.json"
+    opt_file.parent.mkdir(parents=True, exist_ok=True)
+    opt_file.write_text("{corrupt-json", encoding="utf-8")
+    with pytest.raises(DataError, match="Failed to read"):
+        create_world("aborted-world", title="Aborted", system="dnd5e", set_default=True, paths=isolated_xdg)
+    assert not (isolated_xdg.data_dir / "Data" / "worlds" / "aborted-world").exists()
+
+    # Dot-directories are ignored by list_worlds, list_modules, list_systems
+    opt_file.write_text("{}", encoding="utf-8")
+    for subdir, manifest_name in (("worlds", "world.json"), ("modules", "module.json"), ("systems", "system.json")):
+        dot_dir = isolated_xdg.data_dir / "Data" / subdir / ".staging-hidden"
+        dot_dir.mkdir(parents=True, exist_ok=True)
+        (dot_dir / manifest_name).write_text(json.dumps({"id": "hidden", "title": "Hidden"}), encoding="utf-8")
+    assert all(w.id != "hidden" for w in list_worlds(isolated_xdg))
+    assert all(m.id != "hidden" for m in list_modules(paths=isolated_xdg))
+    assert all(s.id != "hidden" for s in list_systems(isolated_xdg))
+
+
+def test_update_packages_check_apply_backup_all_and_security(
+    isolated_xdg: FoundryPaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Seed 3 modules:
+    # 1. dice-so-nice (v5.0.0 -> remote v5.1.0, update available)
+    # 2. tidy-ui (v1.2.0 -> remote v1.2.0, up to date)
+    # 3. local-custom (v0.1.0, no manifest URL -> skipped under --all, DataError when targeted alone)
+    # 4. hijacked-mod (v1.0.0 -> remote manifest returns wrong id "evil-other")
+    mods_root = isolated_xdg.data_dir / "Data" / "modules"
+    for mod_id, data in (
+        (
+            "dice-so-nice",
+            {
+                "id": "dice-so-nice",
+                "title": "Dice So Nice",
+                "version": "5.0.0",
+                "manifest": "https://example.org/dice/module.json",
+            },
+        ),
+        (
+            "tidy-ui",
+            {
+                "id": "tidy-ui",
+                "title": "Tidy UI",
+                "version": "1.2.0",
+                "manifest": "https://example.org/tidy/module.json",
+            },
+        ),
+        (
+            "local-custom",
+            {"id": "local-custom", "title": "Local Custom", "version": "0.1.0"},
+        ),
+        (
+            "hijacked-mod",
+            {
+                "id": "hijacked-mod",
+                "title": "Hijacked",
+                "version": "1.0.0",
+                "manifest": "https://example.org/hijack/module.json",
+            },
+        ),
+    ):
+        d = mods_root / mod_id
+        d.mkdir(parents=True)
+        (d / "module.json").write_text(json.dumps(data), encoding="utf-8")
+
+    # Seed 1 system: dnd5e v6.1.2 -> v6.1.3
+    sys_dir = isolated_xdg.data_dir / "Data" / "systems" / "dnd5e"
+    sys_dir.mkdir(parents=True)
+    (sys_dir / "system.json").write_text(
+        json.dumps(
+            {
+                "id": "dnd5e",
+                "title": "D&D 5e",
+                "version": "6.1.2",
+                "manifest": "https://example.org/dnd5e/system.json",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    dice_new_manifest = {
+        "id": "dice-so-nice",
+        "title": "Dice So Nice",
+        "version": "5.1.0",
+        "manifest": "https://example.org/dice/module.json",
+        "download": "https://example.org/dice/v5.1.0.zip",
+    }
+    tidy_same_manifest = {
+        "id": "tidy-ui",
+        "title": "Tidy UI",
+        "version": "1.2.0",
+        "manifest": "https://example.org/tidy/module.json",
+        "download": "https://example.org/tidy/v1.2.0.zip",
+    }
+    hijack_manifest = {
+        "id": "evil-other",
+        "title": "Hijacked!",
+        "version": "9.9.9",
+        "download": "https://example.org/hijack/evil.zip",
+    }
+    dnd_new_manifest = {
+        "id": "dnd5e",
+        "title": "D&D 5e",
+        "version": "6.1.3",
+        "manifest": "https://example.org/dnd5e/system.json",
+        "download": "https://example.org/dnd5e/v6.1.3.zip",
+    }
+
+    url_map = {
+        "https://example.org/dice/module.json": json.dumps(dice_new_manifest).encode(),
+        "https://example.org/dice/v5.1.0.zip": _make_zip_bytes(
+            {"dice-so-nice/module.json": json.dumps(dice_new_manifest).encode(), "dice-so-nice/main.js": b"//5.1.0"}
+        ),
+        "https://example.org/tidy/module.json": json.dumps(tidy_same_manifest).encode(),
+        "https://example.org/tidy/v1.2.0.zip": _make_zip_bytes(
+            {"tidy-ui/module.json": json.dumps(tidy_same_manifest).encode()}
+        ),
+        "https://example.org/hijack/module.json": json.dumps(hijack_manifest).encode(),
+        "https://example.org/dnd5e/system.json": json.dumps(dnd_new_manifest).encode(),
+        "https://example.org/dnd5e/v6.1.3.zip": _make_zip_bytes(
+            {"system.json": json.dumps(dnd_new_manifest).encode(), "dnd5e.mjs": b"//6.1.3"}
+        ),
+    }
+
+    class FakeResp:
+        def __init__(self, payload: bytes, url: str) -> None:
+            self._buf = io.BytesIO(payload)
+            self._url = url
+
+        def geturl(self) -> str:
+            return self._url
+
+        def __enter__(self) -> "FakeResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+    monkeypatch.setattr(
+        "foundryctl.foundry_data._open_url",
+        lambda req, timeout=30: FakeResp(url_map[req.full_url], req.full_url),
+    )
+
+    cfg = AppConfig()
+
+    # Argument validation: neither or both rejected
+    with pytest.raises(DataError, match="Specify a package ID or pass --all"):
+        update_packages("module", paths=isolated_xdg)
+    with pytest.raises(DataError, match="not both"):
+        update_packages("module", package_id="dice-so-nice", update_all=True, paths=isolated_xdg)
+
+    # Single-package missing manifest URL raises DataError
+    with pytest.raises(DataError, match="no manifest URL"):
+        update_packages("module", package_id="local-custom", paths=isolated_xdg)
+
+    # Single-package mismatched remote manifest ID raises DataError and never installs evil-other
+    with pytest.raises(DataError, match="does not match installed ID"):
+        update_packages("module", package_id="hijacked-mod", paths=isolated_xdg)
+    assert not (mods_root / "evil-other").exists()
+
+    # --all --check (dry-run): reports ok=False + error_count=1 due to hijacked-mod, without touching disk or creating backups
+    chk = update_packages("module", update_all=True, check_only=True, cfg=cfg, paths=isolated_xdg)
+    assert chk["ok"] is False
+    assert chk["error_count"] == 1
+    assert chk["check_only"] is True
+    assert chk["backup_id"] is None
+    assert chk["available_count"] == 1
+    assert chk["updated_count"] == 0
+    by_id = {r["id"]: r for r in chk["results"]}
+    assert by_id["dice-so-nice"]["status"] == "update_available"
+    assert by_id["tidy-ui"]["status"] == "up_to_date"
+    assert by_id["local-custom"]["status"] == "skipped"
+    assert by_id["local-custom"]["error"] == "no_manifest_url"
+    assert by_id["hijacked-mod"]["status"] == "error"
+    assert list_backups(isolated_xdg) == []
+    # Disk untouched
+    assert json.loads((mods_root / "dice-so-nice" / "module.json").read_text(encoding="utf-8"))["version"] == "5.0.0"
+
+    # Apply --all updates: creates automatic pre-update backup, updates dice-so-nice to 5.1.0, reports ok=False + error_count=1
+    upd = update_packages("module", update_all=True, check_only=False, cfg=cfg, paths=isolated_xdg)
+    assert upd["ok"] is False
+    assert upd["error_count"] == 1
+    assert upd["backup_id"] is not None
+    assert "pre-update" in upd["backup_id"]
+    assert upd["updated_count"] == 1
+    assert upd["available_count"] == 1
+    assert len(list_backups(isolated_xdg)) == 1
+    assert json.loads((mods_root / "dice-so-nice" / "module.json").read_text(encoding="utf-8"))["version"] == "5.1.0"
+    assert not (mods_root / "evil-other").exists()
+
+    # MAJOR 2: Prevent silent downgrade (installed 5.2.0 vs remote 5.1.0 -> stays up_to_date unless --force)
+    (mods_root / "dice-so-nice" / "module.json").write_text(
+        json.dumps(
+            {
+                "id": "dice-so-nice",
+                "title": "Dice So Nice",
+                "version": "5.2.0",
+                "manifest": "https://example.org/dice/module.json",
+            }
+        ),
+        encoding="utf-8",
+    )
+    downgrade_chk = update_packages("module", package_id="dice-so-nice", cfg=cfg, paths=isolated_xdg)
+    assert downgrade_chk["ok"] is True
+    assert downgrade_chk["error_count"] == 0
+    assert downgrade_chk["available_count"] == 0
+    assert downgrade_chk["updated_count"] == 0
+    assert downgrade_chk["results"][0]["status"] == "up_to_date"
+    assert json.loads((mods_root / "dice-so-nice" / "module.json").read_text(encoding="utf-8"))["version"] == "5.2.0"
+
+    # With --force, downgrade/reinstall is allowed
+    forced_dg = update_packages("module", package_id="dice-so-nice", force=True, no_backup=True, cfg=cfg, paths=isolated_xdg)
+    assert forced_dg["ok"] is True
+    assert forced_dg["updated_count"] == 1
+    assert json.loads((mods_root / "dice-so-nice" / "module.json").read_text(encoding="utf-8"))["version"] == "5.1.0"
+
+    # Running update again on tidy-ui without --force -> up_to_date, no new backup
+    noop = update_packages("module", package_id="tidy-ui", cfg=cfg, paths=isolated_xdg)
+    assert noop["ok"] is True
+    assert noop["error_count"] == 0
+    assert noop["updated_count"] == 0
+    assert noop["backup_id"] is None
+    assert noop["results"][0]["status"] == "up_to_date"
+
+    # --force with --no-backup reinstalls tidy-ui without creating a backup
+    forced = update_packages("module", package_id="tidy-ui", force=True, no_backup=True, cfg=cfg, paths=isolated_xdg)
+    assert forced["ok"] is True
+    assert forced["updated_count"] == 1
+    assert forced["backup_id"] is None
+    assert forced["results"][0]["status"] == "updated"
+
+    # Systems update with --no-backup
+    sys_upd = update_packages("system", package_id="dnd5e", no_backup=True, cfg=cfg, paths=isolated_xdg)
+    assert sys_upd["ok"] is True
+    assert sys_upd["error_count"] == 0
+    assert sys_upd["kind"] == "system"
+    assert sys_upd["updated_count"] == 1
+    assert sys_upd["available_count"] == 1
+    assert sys_upd["backup_id"] is None
+    assert json.loads((sys_dir / "system.json").read_text(encoding="utf-8"))["version"] == "6.1.3"
+
+    # Existing installed package preserved intact on corrupt zip, timeout, or mismatched extracted manifest ID
+    url_map["https://example.org/dice/v5.1.0.zip"] = b"not-a-valid-zip"
+    with pytest.raises(DataError, match="not a valid zip"):
+        update_packages("module", package_id="dice-so-nice", force=True, no_backup=True, paths=isolated_xdg)
+    assert (mods_root / "dice-so-nice" / "main.js").read_bytes() == b"//5.1.0"
+
+    # Extracted zip containing a module.json with wrong ID must be rejected BEFORE swapping into final_dir
+    url_map["https://example.org/dice/v5.1.0.zip"] = _make_zip_bytes(
+        {"dice-so-nice/module.json": json.dumps({"id": "wrong-inner-id", "version": "5.1.0"}).encode()}
+    )
+    with pytest.raises(DataError, match="Extracted module archive manifest ID"):
+        update_packages("module", package_id="dice-so-nice", force=True, no_backup=True, paths=isolated_xdg)
+    assert (mods_root / "dice-so-nice" / "main.js").read_bytes() == b"//5.1.0"
+
+    # Network TimeoutError is cleanly wrapped as DataError and preserves existing package
+    def timeout_open(req: Any, timeout: int = 30) -> Any:
+        if req.full_url.endswith(".zip"):
+            raise TimeoutError("timed out mid-download")
+        return FakeResp(url_map[req.full_url], req.full_url)
+
+    monkeypatch.setattr("foundryctl.foundry_data._open_url", timeout_open)
+    with pytest.raises(DataError, match="Failed downloading"):
+        update_packages("module", package_id="dice-so-nice", force=True, no_backup=True, paths=isolated_xdg)
+    assert (mods_root / "dice-so-nice" / "main.js").read_bytes() == b"//5.1.0"
+
+    # Insecure http:// manifest URL is still rejected on update
+    bad_mod = mods_root / "insecure-mod"
+    bad_mod.mkdir(parents=True)
+    (bad_mod / "module.json").write_text(
+        json.dumps({"id": "insecure-mod", "version": "1.0.0", "manifest": "http://example.org/mod.json"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(DataError, match="https://"):
+        update_packages("module", package_id="insecure-mod", paths=isolated_xdg)

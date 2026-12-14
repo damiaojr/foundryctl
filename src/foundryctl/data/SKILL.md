@@ -46,13 +46,16 @@ You are assisting a Dungeon Master running **FoundryVTT** locally on Linux/Omarc
 
 ### Worlds, Modules & Systems
 - `foundryctl worlds list --json`
+- `foundryctl worlds create <world-id> --title "Campaign Title" [--system dnd5e] [--description "..."] [--core-version 14] [--allow-missing-system] [--set-default] --json`
 - `foundryctl worlds set-default <world-id> --json`
 - `foundryctl modules list --json`
 - `foundryctl modules install <https-manifest-url> --json`
+- `foundryctl modules update [<module-id> | --all] [--check] [--no-backup] [--force] --json`
 - `foundryctl modules remove <module-id> --json`
 - `foundryctl modules enable <module-id> --json` / `disable <module-id> --json`
 - `foundryctl systems list --json`
 - `foundryctl systems install <https-manifest-url> --json`
+- `foundryctl systems update [<system-id> | --all] [--check] [--no-backup] [--force] --json`
 - `foundryctl systems remove <system-id> --json`
 
 ### Maintenance, Watchdog & Operator

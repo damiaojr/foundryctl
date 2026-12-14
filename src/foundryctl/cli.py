@@ -26,8 +26,9 @@ from foundryctl.config import (
     set_config_value,
     validate_config,
 )
-from foundryctl.errors import FoundryError, SecretError
+from foundryctl.errors import DataError, FoundryError, SecretError
 from foundryctl.foundry_data import (
+    create_world,
     install_package,
     list_modules,
     list_systems,
@@ -35,6 +36,7 @@ from foundryctl.foundry_data import (
     remove_package,
     set_default_world,
     set_module_enabled,
+    update_packages,
 )
 from foundryctl.models import StatusPayload
 from foundryctl.paths import get_paths, stack_lock
@@ -76,9 +78,9 @@ app = typer.Typer(
 config_app = typer.Typer(help="Inspect, update, and validate config.toml.", no_args_is_help=True)
 secrets_app = typer.Typer(help="Manage 0600 secrets.env without exposing secret values.", no_args_is_help=True)
 backup_app = typer.Typer(help="Create, list, and restore FoundryVTT data snapshots.", no_args_is_help=True)
-worlds_app = typer.Typer(help="Inspect FoundryVTT worlds and set the default world.", no_args_is_help=True)
-modules_app = typer.Typer(help="List, install, remove, and toggle FoundryVTT modules.", no_args_is_help=True)
-systems_app = typer.Typer(help="List, install, and remove FoundryVTT game systems.", no_args_is_help=True)
+worlds_app = typer.Typer(help="List, create, and set the default FoundryVTT world.", no_args_is_help=True)
+modules_app = typer.Typer(help="List, install, update, remove, and toggle FoundryVTT modules.", no_args_is_help=True)
+systems_app = typer.Typer(help="List, install, update, and remove FoundryVTT game systems.", no_args_is_help=True)
 watchdog_app = typer.Typer(help="Control the local FoundryVTT watchdog supervisor.", no_args_is_help=True)
 agent_app = typer.Typer(help="Control the Antigravity (agy) Gemini FoundryVTT operator.", no_args_is_help=True)
 skill_app = typer.Typer(help="Manage the bundled Antigravity SKILL.md for foundryctl.", no_args_is_help=True)
@@ -780,6 +782,47 @@ def worlds_list_cmd(
             console.print(table)
 
 
+@worlds_app.command("create")
+def worlds_create_cmd(
+    ctx: typer.Context,
+    world_id: str = typer.Argument(..., help="Safe lowercase world slug (e.g. curse-of-strahd)."),
+    title: str = typer.Option(..., "--title", "-t", help="Display title for the new world."),
+    system: str = typer.Option("dnd5e", "--system", "-s", help="Installed game system ID (default: dnd5e)."),
+    description: str = typer.Option("", "--description", "-d", help="Optional world description."),
+    core_version: str | None = typer.Option(
+        None,
+        "--core-version",
+        help="FoundryVTT core version (defaults to running version if known, else '14').",
+    ),
+    set_default: bool = typer.Option(False, "--set-default", help="Also set this world as default in Config/options.json."),
+    allow_missing_system: bool = typer.Option(
+        False,
+        "--allow-missing-system",
+        help="Allow creating a world even if the game system is not installed yet.",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Output JSON."),
+) -> None:
+    """Create a new FoundryVTT world directory and valid world.json."""
+    j = _is_json(ctx, json_output)
+    with _handle_errors(j):
+        res = create_world(
+            world_id,
+            title=title,
+            system=system,
+            description=description,
+            core_version=core_version,
+            set_default=set_default,
+            allow_missing_system=allow_missing_system,
+            paths=get_paths(),
+        )
+        if j:
+            _emit_json(res)
+        else:
+            w = res["world"]
+            suffix = " (set as default)" if res["default_set"] else ""
+            console.print(f"[green]Created world[/green] {w['id']} ({w['title']}, system={w['system']}){suffix}.")
+
+
 @worlds_app.command("set-default")
 def worlds_set_default_cmd(
     ctx: typer.Context,
@@ -839,6 +882,72 @@ def modules_install_cmd(
             _emit_json(res)
         else:
             console.print(f"[green]Installed module[/green] {res['id']} ({res['version'] or 'unversioned'}).")
+
+
+def _render_package_update_human(res: dict[str, Any]) -> None:
+    kind_plural = "Modules" if res["kind"] == "module" else "Systems"
+    mode_str = "Check" if res["check_only"] else "Update"
+    table = Table(title=f"FoundryVTT {kind_plural} {mode_str}")
+    table.add_column("ID", style="bold cyan")
+    table.add_column("Status")
+    table.add_column("Current")
+    table.add_column("Latest")
+    table.add_column("Notes")
+    styles = {
+        "updated": "green",
+        "up_to_date": "dim",
+        "update_available": "yellow",
+        "skipped": "cyan",
+        "error": "red",
+    }
+    for item in res["results"]:
+        st = item["status"]
+        color = styles.get(st, "white")
+        table.add_row(
+            item["id"],
+            f"[{color}]{st}[/{color}]",
+            item.get("current_version") or "",
+            item.get("latest_version") or "",
+            item.get("error") or "",
+        )
+    console.print(table)
+    if res.get("backup_id"):
+        console.print(f"Pre-update safety backup: {res['backup_id']}")
+
+
+@modules_app.command("update")
+def modules_update_cmd(
+    ctx: typer.Context,
+    package_id: str | None = typer.Argument(None, help="Installed module ID to update (omit when using --all)."),
+    update_all: bool = typer.Option(False, "--all", help="Check/update all installed modules."),
+    check: bool = typer.Option(False, "--check", help="Dry-run: check remote manifests without modifying disk."),
+    no_backup: bool = typer.Option(False, "--no-backup", help="Skip automatic pre-update safety backup."),
+    force: bool = typer.Option(False, "--force", help="Reinstall even if already at the latest version."),
+    json_output: bool = typer.Option(False, "--json", help="Output JSON."),
+) -> None:
+    """Check for or install updates for one or all installed FoundryVTT modules."""
+    j = _is_json(ctx, json_output)
+    with _handle_errors(j):
+        paths = get_paths()
+        cfg = load_config(paths)
+        res = update_packages(
+            "module",
+            package_id=package_id,
+            update_all=update_all,
+            check_only=check,
+            no_backup=no_backup,
+            force=force,
+            cfg=cfg,
+            paths=paths,
+        )
+        if res.get("backup_id"):
+            refresh_status(cfg, paths, probe_health=False)
+        if j:
+            _emit_json(res)
+        else:
+            _render_package_update_human(res)
+        if not res["ok"]:
+            raise typer.Exit(code=DataError.exit_code)
 
 
 @modules_app.command("remove")
@@ -933,6 +1042,41 @@ def systems_install_cmd(
             _emit_json(res)
         else:
             console.print(f"[green]Installed system[/green] {res['id']} ({res['version'] or 'unversioned'}).")
+
+
+@systems_app.command("update")
+def systems_update_cmd(
+    ctx: typer.Context,
+    package_id: str | None = typer.Argument(None, help="Installed system ID to update (omit when using --all)."),
+    update_all: bool = typer.Option(False, "--all", help="Check/update all installed game systems."),
+    check: bool = typer.Option(False, "--check", help="Dry-run: check remote manifests without modifying disk."),
+    no_backup: bool = typer.Option(False, "--no-backup", help="Skip automatic pre-update safety backup."),
+    force: bool = typer.Option(False, "--force", help="Reinstall even if already at the latest version."),
+    json_output: bool = typer.Option(False, "--json", help="Output JSON."),
+) -> None:
+    """Check for or install updates for one or all installed FoundryVTT game systems."""
+    j = _is_json(ctx, json_output)
+    with _handle_errors(j):
+        paths = get_paths()
+        cfg = load_config(paths)
+        res = update_packages(
+            "system",
+            package_id=package_id,
+            update_all=update_all,
+            check_only=check,
+            no_backup=no_backup,
+            force=force,
+            cfg=cfg,
+            paths=paths,
+        )
+        if res.get("backup_id"):
+            refresh_status(cfg, paths, probe_health=False)
+        if j:
+            _emit_json(res)
+        else:
+            _render_package_update_human(res)
+        if not res["ok"]:
+            raise typer.Exit(code=DataError.exit_code)
 
 
 @systems_app.command("remove")
