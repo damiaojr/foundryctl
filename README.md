@@ -1,105 +1,138 @@
 # `foundryctl`
 
-Standalone, zero-sudo **FoundryVTT** server controller for **Linux** (desktop or headless server) powered by **rootless Podman**, **Cloudflare Tunnel**, a lightweight **watchdog daemon**, and an optional **Antigravity (`agy`) Gemini operator**.
+Standalone, zero-sudo **FoundryVTT** server controller for **Linux** (desktop or headless server) powered by **rootless Podman**, **Cloudflare Tunnel**, a persistent **watchdog supervisor**, and an optional **Antigravity (`agy`) Gemini operator**.
 
-No specific desktop environment or distribution is required — `foundryctl` works anywhere rootless Podman and Python 3.12+ are available, while optional desktop integrations degrade gracefully when absent.
-
-## Highlights
-
-- **Rootless Podman Pod (`foundryctl-pod`)**: Runs `docker.io/felddy/foundryvtt:release` and `docker.io/cloudflare/cloudflared:latest` together in one rootless user pod (`--userns=keep-id`) bound strictly to `127.0.0.1:<port>` (default `30000`) — no `sudo`, no router port-forwarding required.
-- **Secret Hygiene**: All secrets (`FOUNDRY_USERNAME`, `FOUNDRY_PASSWORD`, `FOUNDRY_RELEASE_URL`, `FOUNDRY_ADMIN_KEY`, `CLOUDFLARE_TUNNEL_TOKEN`) live atomically in `~/.config/foundryctl/secrets.env` (`0600`) and are passed to Podman strictly via temporary `0600` `--env-file` descriptors (never on CLI `-e` flags visible in `ps`). Logs and error messages are automatically redacted.
-- **Cloudflare Tunnel Modes**:
-  - `quick` (default): Zero-config ephemeral `https://<random>.trycloudflare.com` URL parsed directly from `cloudflared` logs.
-  - `named`: Stable custom domain (`https://vtt.example.com`) using `CLOUDFLARE_TUNNEL_TOKEN` + `tunnel.hostname`.
-  - `none`: Loopback-only local play.
-- **Safe Backups & Restore**: Timestamped `tar.gz` archives with SHA-256 verification, retention pruning, automatic `pre-restore` safety snapshots, and strict tar member validation against path traversal, absolute paths, device nodes, and symlink/hardlink escapes.
-- **Foundry Data Management**: List/create worlds, set default world in `Config/options.json`, list/install/update/remove modules and game systems with HTTPS-only redirect/SSRF validation, downgrade-safe version checks, automatic `pre-update` backups, and zip-slip/zip-bomb protection, while respecting Foundry v11+ LevelDB safety.
-- **Watchdog + Antigravity (`agy`) Gemini Operator**: Monitors server/tunnel health, applies deterministic exponential-backoff restarts, sends optional desktop notifications, and optionally escalates exhausted failures to a bounded read-only Gemini diagnosis (`agy -p --mode=plan --output-format json`).
-- **Universal `--json` Contract**: Every subcommand supports `--json` with deterministic schemas and clean exit codes for scripts, AI agents, and companion UIs.
+Works anywhere rootless Podman and Python 3.12+ are available; optional desktop, `systemd`, `restic`, and AI integrations degrade gracefully when absent. Every subcommand supports a universal `--json` contract with deterministic schemas and exit codes.
 
 ## Prerequisites
 
-### Required (Standalone CLI & Headless Servers)
-- **Rootless Podman** (`podman` working as your normal user, with `subuid`/`subgid` configured)
-- **`uv` and Python 3.12+**
+- **Required**: Rootless Podman (`subuid`/`subgid` configured), `uv`, and Python 3.12+.
+- **Optional** (graceful degradation when absent):
+  - `systemd --user` & `systemd-inhibit` — persistent watchdog unit and sleep/idle inhibition while FoundryVTT runs.
+  - `restic` — encrypted, deduplicated local/offsite backup backend (`s3:`, `b2:`, `rclone:`, local path).
+  - `zstd` — faster/smaller `tar.zst` archives (`--compression zstd`).
+  - `agy` (Antigravity CLI) — interactive Gemini operator (`agent start|open`) and structured incident diagnosis (`agent diagnose`).
+  - `wl-copy` / `xclip`, `omarchy-launch-tui` / `xdg-terminal-exec`, `hyprctl`, `omarchy-notification-send` / `notify-send`, `saga` — clipboard, terminal window focus, desktop alerts, and Saga DM companion integration.
 
-### Optional Desktop & AI Integrations (graceful degradation when absent)
-- **`agy`** (Antigravity CLI) — enables interactive Gemini operator sessions (`foundryctl agent start|open`) and automated incident diagnosis (`foundryctl agent diagnose`).
-- **`wl-copy`** (`wl-clipboard`) — enables `foundryctl url --copy` on Wayland (`foundryctl url` still prints the URL cleanly without it).
-- **`omarchy-launch-tui` / `xdg-terminal-exec`** — used to open a dedicated terminal window for `foundryctl agent start|open`.
-- **`hyprctl`** (Hyprland) — detects and focuses/closes an existing `foundryctl-agent` window instead of opening duplicates.
-- **`omarchy-notification-send`** — delivers desktop alerts when the watchdog exhausts restarts or completes a diagnosis (logged to `watchdog.log` either way).
-
-## Installation
+## Quickstart
 
 ```bash
 git clone https://github.com/damiaojr/foundryctl.git
 cd foundryctl
 uv tool install --editable .
-foundryctl init --install-skill
+
+# Recommended interactive first-time setup (init, credentials, admin key, tunnel, skill, desktop, doctor)
+foundryctl setup
 ```
 
-Optionally install the XDG desktop entry & icon for desktop app launchers:
+For scripted or headless setups:
 
 ```bash
-install -Dm644 share/foundryctl.desktop ~/.local/share/applications/foundryctl.desktop
-install -Dm644 share/foundryctl.svg ~/.local/share/icons/hicolor/scalable/apps/foundryctl.svg
+foundryctl init --install-desktop --install-skill   # XDG dirs, config.toml, .desktop launcher/icon, SKILL.md
+foundryctl skill install                             # Install/update ~/.gemini/config/skills/foundryctl/SKILL.md
+foundryctl secrets set FOUNDRY_USERNAME              # Or set FOUNDRY_RELEASE_URL, or cache FoundryVTT-*.zip
+foundryctl secrets set FOUNDRY_PASSWORD
+foundryctl secrets set FOUNDRY_ADMIN_KEY             # Required before exposing a public tunnel
+foundryctl secrets status                            # Booleans only — never prints secret values
+foundryctl doctor                                    # Non-destructive environment & config checks
 ```
 
-## Omarchy Bar Plugin
+> **Omarchy Bar Plugin**: A companion tray widget lives at [`damiaojr/omarchy-foundryctl`](https://github.com/damiaojr/omarchy-foundryctl) (`omarchy plugin add https://github.com/damiaojr/omarchy-foundryctl --enable && omarchy bar put anansi.foundryctl --section tray`).
 
-Looking for a tray widget for **Omarchy**? The companion Omarchy bar plugin lives in its own dedicated repository: **[`damiaojr/omarchy-foundryctl`](https://github.com/damiaojr/omarchy-foundryctl)**.
-
-It adds a color-coded D20 tray icon (right-click to copy the invite URL) and a `PopupCard` with quick Server, Watchdog, Gemini Agent, URL, Browser, and Backup controls backed by `foundryctl`:
+## Daily DM Workflows
 
 ```bash
-omarchy plugin add https://github.com/damiaojr/omarchy-foundryctl --enable
-omarchy bar put anansi.foundryctl --section tray
+# 1. Preflight doctor, optional default world, pre-session backup, start stack + watchdog, copy invite URL, open Saga
+foundryctl session start --world my-campaign --saga my-campaign
+
+# 2. External pre-game smoke test (local health, active world, external HTTPS & WebSocket handshake, battery, disk/RAM)
+foundryctl session check
+
+# 3. Guard connected players (active_users > 0 requires --yes), stop watchdog + stack, take cold post-session backup
+foundryctl session end --saga my-campaign
 ```
 
-## Quick Start
+`--world`, `--saga`, `--label`, `--skip-backup`, and `--no-watchdog` are all optional.
 
-### 1. Configure FoundryVTT Credentials (choose one method)
-
-- **FoundryVTT Account (recommended)**:
-  ```bash
-  foundryctl secrets set FOUNDRY_USERNAME
-  foundryctl secrets set FOUNDRY_PASSWORD
-  foundryctl secrets set FOUNDRY_ADMIN_KEY   # optional
-  ```
-- **Timed Release URL**:
-  ```bash
-  foundryctl secrets set FOUNDRY_RELEASE_URL
-  ```
-- **Local Cached Zip**:
-  Copy your downloaded `FoundryVTT-*.zip` into `~/.local/share/foundryctl/cache/`.
-
-Verify configuration without printing secrets:
-```bash
-foundryctl secrets status
-foundryctl doctor
-```
-
-### 2. Configure Cloudflare Tunnel
-
-- **Quick Tunnel (default)**: Ready out of the box (`tunnel.mode = "quick"`).
-- **Named Tunnel (custom domain)**:
-  ```bash
-  foundryctl config set tunnel.mode named
-  foundryctl config set tunnel.hostname vtt.example.com
-  foundryctl secrets set CLOUDFLARE_TUNNEL_TOKEN
-  ```
-- **Local only**:
-  ```bash
-  foundryctl config set tunnel.mode none
-  ```
-
-### 3. Start & Share URL
+## Server & Tunnel Lifecycle
 
 ```bash
-foundryctl start
-foundryctl url --copy
+foundryctl start [--no-wait] [--allow-unprotected]
+foundryctl stop [--yes]
+foundryctl restart [--no-wait] [--yes]
+foundryctl status [--state-only] [--notify]          # Live status + optional desktop notification summary
+foundryctl health                                    # Direct /api/status HTTP probe
+foundryctl url [--copy] [--local]                    # Print or copy public tunnel (or local) URL
+foundryctl logs [--service server|tunnel] [--tail 100] [-f]
 ```
+
+### Cloudflare Tunnel (`quick` | `named` | `none`)
+
+- **Quick Tunnel (default)**: Zero-config ephemeral `https://<random>.trycloudflare.com` URL.
+- **Named Tunnel (permanent URL)**: Guided setup storing `CLOUDFLARE_TUNNEL_TOKEN` (`0600`) and `tunnel.hostname`:
+  ```bash
+  foundryctl tunnel setup-named                      # Interactive wizard (or --hostname <fqdn> --token-stdin)
+  foundryctl tunnel restart                          # Restart only the tunnel sidecar without disturbing FoundryVTT
+  ```
+- **Local only**: `foundryctl config set tunnel.mode none`.
+
+### Container Upgrades & Rollback
+
+```bash
+foundryctl upgrade --check                           # Compare local vs remote OCI image digests
+foundryctl upgrade [--no-backup] [--no-restart]      # Cold pre-upgrade backup (records image digests), pull, restart
+foundryctl upgrade --rollback <backup-id>            # Pin server/tunnel image digests from backup + print restore steps
+```
+
+## Backups & Restore
+
+Supports local `tar` archives (`gzip` or `zstd`) with SHA-256 sidecars and a pluggable `restic` backend for encrypted, deduplicated local or offsite snapshots:
+
+```bash
+# Tar snapshots (full or fast world-only; optional quiesce stop/start, pin against retention pruning, zstd)
+foundryctl backup create --label pre-session [--world-only] [--quiesce] [--pin] [--compression zstd]
+foundryctl backup list [--backend tar|restic]
+foundryctl backup verify <backup-id> [--backend tar|restic]
+foundryctl backup restore <backup-id> --yes [--no-pre-backup] [--backend tar|restic]
+
+# Pluggable Restic backend (local path, s3:, b2:, rclone:, etc.)
+foundryctl secrets set RESTIC_PASSWORD
+foundryctl backup restic-init --repo /path/to/repo   # Initializes repo & saves backup.restic_repository
+foundryctl config set backup.backend restic
+```
+
+Restores validate SHA-256 checksums and tar member safety (blocking path traversal, absolute paths, device nodes, and symlink/hardlink escapes) and automatically take a `pre-restore` safety backup.
+
+## Package & Asset Management
+
+```bash
+# Worlds
+foundryctl worlds list
+foundryctl worlds create <id> --title "Campaign" --system dnd5e --set-default
+foundryctl worlds set-default <id>
+
+# Modules & Systems (HTTPS/SSRF validation, compatibility gating, automatic pre-update backups, zip-slip/bomb guards)
+foundryctl modules list
+foundryctl modules install <https-manifest-url>
+foundryctl modules update --all --check              # Dry-run compatibility check against installed core & system
+foundryctl modules update --all [--force]
+foundryctl modules remove <id> --yes
+foundryctl modules enable <id> | disable <id>        # Respects Foundry v11+ LevelDB safety
+
+foundryctl systems list | install <url> | update --all [--check] [--force] | remove <id> --yes
+
+# Media Bandwidth Audit (flags oversized images/audio/video & estimates remote player transfer times)
+foundryctl assets audit [--min-mb 2] [--top 20] [--upload-mbps 10]
+```
+
+## Security & SRE Highlights
+
+- **Podman Secrets (`0400`) & Secret Hygiene**: Secrets live in `~/.config/foundryctl/secrets.env` (`0600`) and are synced into Podman via stdin and mounted strictly at `0400` inside containers — never passed as CLI `-e` arguments. Logs, errors, and JSON payloads are recursively redacted (raw, URL-encoded, and JSON-escaped). Public tunnel exposure is blocked unless `FOUNDRY_ADMIN_KEY` or `Config/admin.txt` is configured (or `--allow-unprotected` is explicitly passed).
+- **Container Hardening**: Rootless Podman pod (`--userns=keep-id`) bound to `127.0.0.1:<port>`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--read-only` on the tunnel container, plus configurable memory, PID, and log-size limits (`server.memory_limit`, `server.pids_limit`, `server.log_max_size`).
+- **Strict Filesystem Permissions & Locking**: XDG config/state/runtime directories are `0700`, sensitive state/diagnosis/secret files are `0600`, writes are atomic, and concurrent stack/watchdog mutations are serialized with `fcntl` locks.
+- **Sleep Inhibition (`systemd-inhibit`)**: Prevents laptop suspend/idle while FoundryVTT is running (`server.inhibit_sleep = true`), verified by PID + `/proc/<pid>/stat` starttime on teardown.
+- **Persistent Watchdog (`systemd --user`)**: Runs via `foundryctl-watchdog.service` (with detached subprocess fallback via `--no-systemd`), featuring startup/wake grace periods (`watchdog.startup_grace_seconds`, `watchdog.wake_grace_seconds`), exponential-backoff restarts (`watchdog.max_restarts`), optional idle auto-stop with pre-stop backup (`watchdog.idle_stop_minutes`, `watchdog.idle_stop_backup`), and laptop low-battery auto-stop protection (`watchdog.low_battery_percent`).
+- **Structured Gemini (`agy`) Diagnosis**: `foundryctl agent diagnose` collects redacted status, `doctor`, container logs, and world/system/module/backup inventory, invokes a bounded read-only `agy -p --mode=plan --output-format json` run, and persists a structured JSON report (`status`, `headline`, `root_cause`, `actions`) to `last-diagnosis.json` and `last-diagnosis.md`. Interactive sessions are managed with `foundryctl agent start|open|stop|status`.
 
 ## XDG Directory Layout
 
@@ -107,30 +140,18 @@ foundryctl url --copy
 | --- | --- |
 | Configuration | `~/.config/foundryctl/config.toml` |
 | Secrets (`0600`) | `~/.config/foundryctl/secrets.env` |
-| Foundry `/data` volume | `~/.local/share/foundryctl/data` |
-| Local zip cache (`/data/container_cache`) | `~/.local/share/foundryctl/cache` |
-| Backups (`*.tar.gz` + `*.json`) | `~/.local/share/foundryctl/backups` |
-| Live state (`state.json`, PID, logs, diagnoses) | `~/.local/state/foundryctl/` |
-| Installed Antigravity skill | `~/.gemini/config/skills/foundryctl/SKILL.md` |
+| Foundry `/data` & cache | `~/.local/share/foundryctl/{data,cache}` |
+| Backups (`tar.gz`/`tar.zst` + `.json`) | `~/.local/share/foundryctl/backups` |
+| Live state, locks, logs, diagnoses (`0700`/`0600`) | `~/.local/state/foundryctl/` |
+| Watchdog user unit | `~/.config/systemd/user/foundryctl-watchdog.service` |
+| Antigravity skill | `~/.gemini/config/skills/foundryctl/SKILL.md` |
 
-## CLI Reference
-
-Every command accepts `--json` (either before or after the subcommand):
-
-- **Setup & Diagnostics**: `init`, `doctor`, `health`, `status [--state-only]`, `version`, `upgrade`
-- **Config & Secrets**: `config show|get|set|validate`, `secrets status|set|unset`
-- **Server & Tunnel**: `start`, `stop`, `restart`, `url [--copy] [--local]`, `logs [--service server|tunnel] [--tail N]`
-- **Backups**: `backup create [--label NAME]`, `backup list`, `backup restore <id>`
-- **Foundry Content**: `worlds list|create|set-default`, `modules list|install|update|remove|enable|disable`, `systems list|install|update|remove`
-- **Watchdog**: `watchdog start|stop|status|run`
-- **Gemini Operator**: `agent start|open|stop|status|diagnose`
-- **Skill**: `skill install|path|print`
-
-## Development & Tests
+## Development & Testing
 
 ```bash
-uv sync
+uv sync --dev
 uv run pytest -v
+desktop-file-validate share/foundryctl.desktop
 ```
 
-All tests are hermetic using temporary `XDG_*` directories and mocked Podman/HTTP/`agy`/`hyprctl` interfaces.
+All tests are hermetic, isolated to temporary `XDG_*` directories with mocked Podman, HTTP, `restic`, `systemd`, `agy`, and desktop interfaces.

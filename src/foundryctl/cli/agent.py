@@ -119,7 +119,13 @@ def agent_status_cmd(
             state = "[green]active[/green]" if st.active else "[dim]inactive[/dim]"
             console.print(f"Agent: {state} (pid={st.pid}, window={st.window_address}, escalation={st.escalation_enabled})")
             if st.last_diagnosis_summary:
-                console.print(Panel(st.last_diagnosis_summary, title=f"Last Diagnosis ({st.last_diagnosis_at})"))
+                title = f"Last Diagnosis ({st.last_diagnosis_at})"
+                if st.last_diagnosis_status:
+                    title = f"Last Diagnosis [{st.last_diagnosis_status.upper()}] ({st.last_diagnosis_at})"
+                body = st.last_diagnosis_summary
+                if st.last_diagnosis_actions:
+                    body += "\n\nActions:\n" + "\n".join(f"- {act}" for act in st.last_diagnosis_actions)
+                console.print(Panel(body, title=title))
 
 
 @agent_app.command("diagnose")
@@ -154,4 +160,14 @@ def agent_diagnose_cmd(
         if j:
             emit_json(record)
         else:
-            console.print(Panel(record["summary"], title=f"Gemini Diagnosis ({record['diagnosed_at']})"))
+            status_val = record.get("status")
+            title = (
+                f"Gemini Diagnosis [{str(status_val).upper()}] ({record['diagnosed_at']})"
+                if status_val
+                else f"Gemini Diagnosis ({record['diagnosed_at']})"
+            )
+            body = record["summary"]
+            actions = record.get("actions")
+            if isinstance(actions, list) and actions:
+                body += "\n\nActions:\n" + "\n".join(f"- {act}" for act in actions)
+            console.print(Panel(body, title=title))

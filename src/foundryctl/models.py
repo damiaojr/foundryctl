@@ -148,6 +148,27 @@ class BackupConfig(BaseModel):
     retain: int = Field(default=10, ge=1, le=500)
     compression: Literal["gzip", "zstd"] = "gzip"
     protected_labels: list[str] = Field(default_factory=list)
+    backend: Literal["tar", "restic"] = "tar"
+    restic_repository: str | None = None
+    stale_warning_days: int = Field(default=7, ge=0, le=365)
+
+    @field_validator("restic_repository")
+    @classmethod
+    def _validate_restic_repository(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        if any(ord(c) < 32 or ord(c) == 127 for c in v):
+            raise ValueError(
+                f"backup.restic_repository must not contain newlines or control characters; got {v!r}"
+            )
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        if cleaned.startswith("-"):
+            raise ValueError(
+                f"backup.restic_repository must not start with '-'; got {v!r}"
+            )
+        return cleaned
 
 
 class WatchdogConfig(BaseModel):
@@ -157,6 +178,10 @@ class WatchdogConfig(BaseModel):
     max_restarts: int = Field(default=3, ge=0, le=50)
     backoff_base_seconds: int = Field(default=5, ge=1, le=300)
     wake_grace_seconds: int = Field(default=45, ge=0, le=600)
+    startup_grace_seconds: int = Field(default=30, ge=0, le=300)
+    idle_stop_minutes: int = Field(default=0, ge=0, le=1440)
+    idle_stop_backup: bool = True
+    low_battery_percent: int = Field(default=15, ge=0, le=90)
 
 
 class AgentConfig(BaseModel):
@@ -218,6 +243,9 @@ class ServerStatus(BaseModel):
     active_world: str | None = None
     active_users: int | None = None
     foundry_version: str | None = None
+    memory_mb: float | None = None
+    memory_limit_mb: float | None = None
+    cpu_percent: float | None = None
     error: str | None = None
 
 
@@ -236,7 +264,10 @@ class WatchdogStatus(BaseModel):
     restart_count: int = 0
     last_check_at: str | None = None
     escalation_enabled: bool = False
+    active_incident: str | None = None
     last_incident: str | None = None
+    last_incident_at: str | None = None
+    last_incident_resolved_at: str | None = None
 
 
 class AgentStatus(BaseModel):
@@ -247,6 +278,8 @@ class AgentStatus(BaseModel):
     escalation_enabled: bool = False
     last_diagnosis_at: str | None = None
     last_diagnosis_summary: str | None = None
+    last_diagnosis_status: Literal["healthy", "degraded", "critical", "unknown"] | None = None
+    last_diagnosis_actions: list[str] = Field(default_factory=list)
 
 
 class BackupsSummary(BaseModel):
@@ -282,6 +315,8 @@ class BackupMeta(BaseModel):
     compression: str = "gzip"
     image_digests: dict[str, str] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
+    scope: Literal["full", "world-only"] = "full"
+    backend: Literal["tar", "restic"] = "tar"
 
 
 BackupRecord = BackupMeta
@@ -327,6 +362,13 @@ class DoctorReport(BaseModel):
     checks: list[DoctorCheck] = Field(default_factory=list)
 
 
+class DiagnosisReport(BaseModel):
+    status: Literal["healthy", "degraded", "critical", "unknown"] = "unknown"
+    headline: str
+    root_cause: str = ""
+    actions: list[str] = Field(default_factory=list)
+
+
 class AgentState(BaseModel):
     active: bool = False
     pid: int | None = None
@@ -339,14 +381,21 @@ class AgentState(BaseModel):
     started_at: str | None = None
     last_diagnosis_at: str | None = None
     last_diagnosis_summary: str | None = None
+    last_diagnosis_status: Literal["healthy", "degraded", "critical", "unknown"] | None = None
+    last_diagnosis_actions: list[str] = Field(default_factory=list)
 
 
 class WatchdogState(BaseModel):
     desired_state: Literal["running", "stopped"] = "stopped"
     managed_by: Literal["systemd-user", "systemd", "pid", "none"] = "none"
     restart_count: int = 0
+    healthy_streak: int = 0
     last_check_at: str | None = None
+    active_incident: str | None = None
     last_incident: str | None = None
+    last_incident_at: str | None = None
+    last_incident_resolved_at: str | None = None
     last_restart_at: str | None = None
     wake_grace_until: str | None = None
+    idle_since: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)

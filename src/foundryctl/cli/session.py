@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import base64
+import http.client
+import ipaddress
 import json
+import os
 import re
 import shutil
+import ssl
 import subprocess
 from typing import Any
+from urllib.parse import urlparse
 
 import typer
 from rich.panel import Panel
+from rich.table import Table
 
 from foundryctl.backups import _sanitize_label, create_backup
 from foundryctl.cli.common import (
@@ -25,10 +32,23 @@ from foundryctl.cli.common import (
 from foundryctl.config import load_config
 from foundryctl.errors import FoundryError
 from foundryctl.foundry_data import set_default_world
+from foundryctl.models import SAFE_HOSTNAME_RE
 from foundryctl.paths import get_paths, stack_lock
-from foundryctl.podman import start_stack, stop_stack, wait_for_stack_ready
-from foundryctl.status import refresh_status, run_doctor
-from foundryctl.watchdog import set_desired_state, start_watchdog, stop_watchdog
+from foundryctl.podman import (
+    get_server_status,
+    get_tunnel_status,
+    start_stack,
+    stop_stack,
+    wait_for_stack_ready,
+)
+from foundryctl.secrets import load_secrets
+from foundryctl.status import (
+    DISK_ERROR_FREE_BYTES,
+    DISK_WARN_FREE_BYTES,
+    refresh_status,
+    run_doctor,
+)
+from foundryctl.watchdog import read_power_status, set_desired_state, start_watchdog, stop_watchdog
 
 session_app = typer.Typer(help="One-command D&D session start and end workflows.", no_args_is_help=True)
 
@@ -324,3 +344,428 @@ def session_end_cmd(
             console.print(Panel.fit("\n".join(lines), title="Session Ended", border_style="green"))
             for warning in warnings:
                 console.print(f"[yellow]Warning:[/yellow] {warning}")
+
+
+def _validate_public_https_url(url: str) -> tuple[str, int, str] | None:
+    """Validate that a public probe URL is strictly https:// with a safe public FQDN (no IPs or local domains)."""
+    if not url or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in url):
+        return None
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "https":
+        return None
+    if parsed.username or parsed.password:
+        return None
+    hostname = parsed.hostname
+    if not hostname or hostname.startswith("-"):
+        return None
+    lower_host = hostname.rstrip(".").lower()
+    if lower_host == "localhost" or lower_host.endswith((".local", ".localhost", ".internal")):
+        return None
+    try:
+        ipaddress.ip_address(lower_host)
+        return None
+    except ValueError:
+        pass
+    if not SAFE_HOSTNAME_RE.match(lower_host):
+        return None
+    try:
+        port = parsed.port or 443
+    except ValueError:
+        return None
+    if not (1 <= port <= 65535):
+        return None
+    host_header = lower_host if port == 443 else f"{lower_host}:{port}"
+    return lower_host, port, host_header
+
+
+def _is_socketio_400_body(body_bytes: bytes) -> bool:
+    """Return True if an HTTP 400 body is a genuine Engine.IO / Socket.IO JSON handshake error payload."""
+    if not body_bytes:
+        return False
+    try:
+        payload = json.loads(body_bytes.decode("utf-8", errors="strict"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    code = payload.get("code")
+    message = payload.get("message")
+    return isinstance(code, int) and not isinstance(code, bool) and isinstance(message, str) and bool(message.strip())
+
+
+def probe_public_url(url: str, *, timeout: float = 8.0) -> dict[str, Any]:
+    """Probe an external https:// FoundryVTT URL via GET /api/status and a WebSocket upgrade handshake."""
+    validated = _validate_public_https_url(url)
+    if validated is None:
+        return {
+            "ok": False,
+            "http_status": None,
+            "ws_status": None,
+            "ws_reachable": False,
+            "error": f"Invalid public URL {url!r}: only https:// URLs with a valid hostname are allowed.",
+        }
+    hostname, port, host_header = validated
+    ssl_ctx = ssl.create_default_context()
+
+    http_status: int | None = None
+    conn: http.client.HTTPSConnection | None = None
+    try:
+        conn = http.client.HTTPSConnection(hostname, port=port, timeout=timeout, context=ssl_ctx)
+        conn.request(
+            "GET",
+            "/api/status",
+            headers={
+                "Host": host_header,
+                "Accept": "application/json",
+                "User-Agent": "foundryctl-session-check/1",
+            },
+        )
+        resp = conn.getresponse()
+        http_status = int(resp.status)
+        resp.read(65536)
+    except (ssl.SSLError, http.client.HTTPException, OSError, TimeoutError) as exc:
+        return {
+            "ok": False,
+            "http_status": http_status,
+            "ws_status": None,
+            "ws_reachable": False,
+            "error": f"HTTPS /api/status probe failed: {exc}",
+        }
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    if http_status != 200:
+        return {
+            "ok": False,
+            "http_status": http_status,
+            "ws_status": None,
+            "ws_reachable": False,
+            "error": f"External /api/status returned HTTP {http_status} (expected 200).",
+        }
+
+    ws_status: int | None = None
+    ws_body = b""
+    ws_conn: http.client.HTTPSConnection | None = None
+    try:
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        ws_conn = http.client.HTTPSConnection(hostname, port=port, timeout=timeout, context=ssl_ctx)
+        ws_conn.request(
+            "GET",
+            "/socket.io/?EIO=4&transport=websocket",
+            headers={
+                "Host": host_header,
+                "Connection": "Upgrade",
+                "Upgrade": "websocket",
+                "Sec-WebSocket-Version": "13",
+                "Sec-WebSocket-Key": ws_key,
+                "Origin": f"https://{host_header}",
+                "User-Agent": "foundryctl-session-check/1",
+            },
+        )
+        ws_resp = ws_conn.getresponse()
+        ws_status = int(ws_resp.status)
+        if ws_status != 101:
+            ws_body = ws_resp.read(4096)
+    except (ssl.SSLError, http.client.HTTPException, OSError, TimeoutError) as exc:
+        return {
+            "ok": False,
+            "http_status": http_status,
+            "ws_status": ws_status,
+            "ws_reachable": False,
+            "error": f"WebSocket upgrade probe failed: {exc}",
+        }
+    finally:
+        if ws_conn is not None:
+            try:
+                ws_conn.close()
+            except Exception:
+                pass
+
+    ws_reachable = ws_status == 101 or (ws_status == 400 and _is_socketio_400_body(ws_body))
+    if not ws_reachable:
+        return {
+            "ok": False,
+            "http_status": http_status,
+            "ws_status": ws_status,
+            "ws_reachable": False,
+            "error": f"External WebSocket upgrade probe returned HTTP {ws_status} (expected 101 or Socket.IO 400).",
+        }
+
+    return {
+        "ok": True,
+        "http_status": http_status,
+        "ws_status": ws_status,
+        "ws_reachable": True,
+        "error": None,
+    }
+
+
+@session_app.command("check")
+def session_check_cmd(
+    ctx: typer.Context,
+    json_output: bool = typer.Option(False, "--json", help="Output JSON."),
+) -> None:
+    """Run an external pre-game smoke test verifying health, active world, tunnel HTTPS/WS, power, and resources."""
+    j = is_json(ctx, json_output)
+    with handle_errors(j):
+        paths = get_paths()
+        cfg = load_config(paths)
+        secrets = load_secrets(paths)
+
+        with maybe_spinner("Running pre-game session smoke checks...", j):
+            srv = get_server_status(cfg, probe_health=True)
+            tun = get_tunnel_status(cfg, secrets=secrets)
+
+            checks: list[dict[str, Any]] = []
+
+            # 1. Local server health
+            if srv.state == "running" and srv.healthy:
+                details = f"Healthy at {srv.local_url}/api/status"
+                if srv.foundry_version:
+                    details += f" (v{srv.foundry_version})"
+                if srv.active_users is not None:
+                    details += f", users={srv.active_users}"
+                checks.append(
+                    {"name": "server_health", "status": "ok", "message": details, "remediation": None}
+                )
+            else:
+                err_detail = f" ({srv.error})" if srv.error else ""
+                checks.append(
+                    {
+                        "name": "server_health",
+                        "status": "error",
+                        "message": f"Server is {srv.state} (healthy={srv.healthy}){err_detail}.",
+                        "remediation": "Run `foundryctl start` or inspect `foundryctl logs`.",
+                    }
+                )
+
+            # 2. Active world
+            if not srv.healthy:
+                checks.append(
+                    {
+                        "name": "active_world",
+                        "status": "error",
+                        "message": "Cannot verify active world while FoundryVTT server is unhealthy.",
+                        "remediation": "Resolve server_health before checking the active world.",
+                    }
+                )
+            elif srv.active_world:
+                checks.append(
+                    {
+                        "name": "active_world",
+                        "status": "ok",
+                        "message": f"Active world loaded: {srv.active_world}.",
+                        "remediation": None,
+                    }
+                )
+            else:
+                checks.append(
+                    {
+                        "name": "active_world",
+                        "status": "warn",
+                        "message": "No active world loaded — FoundryVTT is still on the Setup screen.",
+                        "remediation": "Launch a world in FoundryVTT Setup or run `foundryctl worlds set-default <id>`.",
+                    }
+                )
+
+            # 3. Public tunnel URL (HTTPS + WebSocket probe)
+            public_url_ok = True
+            if not tun.enabled:
+                checks.append(
+                    {
+                        "name": "public_url",
+                        "status": "ok",
+                        "message": "Public tunnel disabled (`tunnel.mode = \"none\"`); local-only mode.",
+                        "remediation": None,
+                    }
+                )
+            elif not tun.public_url:
+                public_url_ok = False
+                checks.append(
+                    {
+                        "name": "public_url",
+                        "status": "error",
+                        "message": f"Tunnel is enabled ({tun.mode}) but no public URL is available (state={tun.state}).",
+                        "remediation": "Inspect `foundryctl logs --service tunnel` or run `foundryctl tunnel restart`.",
+                    }
+                )
+            else:
+                ext_probe = probe_public_url(tun.public_url, timeout=8.0)
+                if ext_probe["ok"]:
+                    checks.append(
+                        {
+                            "name": "public_url",
+                            "status": "ok",
+                            "message": (
+                                f"External HTTPS (/api/status HTTP {ext_probe['http_status']}) & "
+                                f"WebSocket (HTTP {ext_probe['ws_status']}) OK at {tun.public_url}."
+                            ),
+                            "remediation": None,
+                        }
+                    )
+                else:
+                    public_url_ok = False
+                    checks.append(
+                        {
+                            "name": "public_url",
+                            "status": "error",
+                            "message": f"External probe failed for {tun.public_url}: {ext_probe['error']}",
+                            "remediation": "Run `foundryctl tunnel restart` and verify Cloudflare Tunnel connectivity.",
+                        }
+                    )
+
+            # 4. Laptop power safety
+            power = read_power_status()
+            batt_pct = power.get("battery_percent")
+            batt_st = power.get("battery_status")
+            if power.get("discharging"):
+                threshold = cfg.watchdog.low_battery_percent
+                if threshold > 0 and batt_pct is not None and batt_pct <= threshold:
+                    checks.append(
+                        {
+                            "name": "power",
+                            "status": "error",
+                            "message": (
+                                f"Battery critically low ({batt_pct}%, discharging <= {threshold}% threshold)."
+                            ),
+                            "remediation": "Plug in AC power immediately before starting the session.",
+                        }
+                    )
+                else:
+                    pct_str = f"{batt_pct}%" if batt_pct is not None else "unknown%"
+                    checks.append(
+                        {
+                            "name": "power",
+                            "status": "warn",
+                            "message": f"Laptop running on battery ({pct_str}, discharging).",
+                            "remediation": "Plug in AC power for a multi-hour FoundryVTT session.",
+                        }
+                    )
+            elif batt_pct is not None:
+                st_label = f", {batt_st}" if batt_st else ""
+                checks.append(
+                    {
+                        "name": "power",
+                        "status": "ok",
+                        "message": f"On AC power (battery {batt_pct}%{st_label}).",
+                        "remediation": None,
+                    }
+                )
+            else:
+                checks.append(
+                    {
+                        "name": "power",
+                        "status": "ok",
+                        "message": "AC / desktop power (no battery detected).",
+                        "remediation": None,
+                    }
+                )
+
+            # 5. Resources (disk free space + container memory)
+            res_status = "ok"
+            res_parts: list[str] = []
+            res_remediations: list[str] = []
+
+            try:
+                paths.ensure_dirs()
+                usage = shutil.disk_usage(paths.backups_dir)
+                free_bytes = int(usage.free)
+                free_gib = free_bytes / (1024 * 1024 * 1024)
+                if free_bytes < DISK_ERROR_FREE_BYTES:
+                    res_status = "error"
+                    res_parts.append(f"disk critically low ({free_bytes / (1024 * 1024):.0f} MiB free)")
+                    res_remediations.append("Free disk space or prune old backups immediately.")
+                elif free_bytes < DISK_WARN_FREE_BYTES:
+                    res_status = "warn"
+                    res_parts.append(f"disk low ({free_gib:.2f} GiB free)")
+                    res_remediations.append("Free disk space or reduce `backup.retain`.")
+                else:
+                    res_parts.append(f"disk {free_gib:.2f} GiB free")
+            except OSError as exc:
+                res_status = "error"
+                res_parts.append(f"disk check failed ({exc})")
+
+            if srv.memory_mb is not None and srv.memory_limit_mb and srv.memory_limit_mb > 0:
+                mem_ratio = srv.memory_mb / srv.memory_limit_mb
+                mem_desc = f"memory {srv.memory_mb:.0f}/{srv.memory_limit_mb:.0f} MiB ({mem_ratio * 100:.0f}%)"
+                if mem_ratio >= 0.85:
+                    if res_status == "ok":
+                        res_status = "warn"
+                    res_parts.append(f"HIGH {mem_desc}")
+                    res_remediations.append(
+                        "Consider raising `server.memory_limit` or disabling heavy modules."
+                    )
+                else:
+                    res_parts.append(mem_desc)
+            if srv.cpu_percent is not None:
+                res_parts.append(f"cpu {srv.cpu_percent:.1f}%")
+
+            checks.append(
+                {
+                    "name": "resources",
+                    "status": res_status,
+                    "message": "; ".join(res_parts) + ".",
+                    "remediation": " ".join(res_remediations) if res_remediations else None,
+                }
+            )
+
+        ok = all(chk["status"] != "error" for chk in checks)
+        ready_for_players = bool(
+            ok
+            and srv.healthy
+            and srv.active_world
+            and ((not tun.enabled) or (bool(tun.public_url) and public_url_ok))
+        )
+        invite_url = tun.public_url or srv.local_url
+        result: dict[str, Any] = {
+            "ok": ok,
+            "ready_for_players": ready_for_players,
+            "active_world": srv.active_world,
+            "local_url": srv.local_url,
+            "invite_url": invite_url,
+            "checks": checks,
+        }
+        if j:
+            emit_json(result)
+        else:
+            table = Table(title="FoundryVTT Pre-Game Session Check")
+            table.add_column("Check", style="bold")
+            table.add_column("Status")
+            table.add_column("Message")
+            table.add_column("Remediation")
+            styles = {"ok": "green", "warn": "yellow", "error": "red"}
+            for chk in checks:
+                st = styles.get(chk["status"], "white")
+                table.add_row(
+                    chk["name"],
+                    f"[{st}]{chk['status'].upper()}[/{st}]",
+                    chk["message"],
+                    chk["remediation"] or "",
+                )
+            console.print(table)
+            if ready_for_players:
+                console.print(
+                    Panel.fit(
+                        f"Ready for players! Invite URL: [bold green]{invite_url}[/bold green]\n"
+                        f"Active world: {srv.active_world}",
+                        title="Session Check: READY",
+                        border_style="green",
+                    )
+                )
+            else:
+                border = "red" if not ok else "yellow"
+                summary_msg = (
+                    "Resolve errors above before inviting players."
+                    if not ok
+                    else "Server is reachable, but check warnings (e.g. launch a world from Setup)."
+                )
+                console.print(Panel.fit(summary_msg, title="Session Check: NOT READY", border_style=border))
+        if not ok:
+            raise typer.Exit(code=1)

@@ -177,4 +177,6 @@ def validate_config(paths: FoundryPaths | None = None) -> tuple[bool, list[str],
         issues.append(
             f"tunnel.metrics_port ({cfg.tunnel.metrics_port}) must not equal server.port ({cfg.server.port})."
         )
+    if cfg.backup.backend == "restic" and not cfg.backup.restic_repository:
+        issues.append("backup.backend is 'restic' but backup.restic_repository is not configured.")
     return len(issues) == 0, issues, cfg

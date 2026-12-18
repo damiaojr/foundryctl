@@ -7,6 +7,7 @@ import sys
 from typing import Any
 
 import typer
+from pydantic import ValidationError
 from rich.panel import Panel
 from rich.table import Table
 
@@ -19,6 +20,7 @@ from foundryctl.cli.common import (
     copy_to_clipboard,
     emit_json,
     handle_errors,
+    is_interactive_tty,
     is_json,
     maybe_spinner,
     render_doctor_human,
@@ -26,9 +28,9 @@ from foundryctl.cli.common import (
     send_desktop_notification,
 )
 from foundryctl.config import load_config, save_config
-from foundryctl.errors import BackupError, FoundryError
+from foundryctl.errors import BackupError, ConfigError, FoundryError, SecretError
 from foundryctl.foundry_data import read_options
-from foundryctl.models import _validate_image_ref
+from foundryctl.models import SAFE_HOSTNAME_RE, AppConfig, _validate_image_ref
 from foundryctl.paths import get_paths, stack_lock
 from foundryctl.podman import (
     check_image_updates,
@@ -44,7 +46,7 @@ from foundryctl.podman import (
     stream_container_logs,
     wait_for_stack_ready,
 )
-from foundryctl.secrets import load_secrets
+from foundryctl.secrets import load_secrets, set_secret, unset_secret
 from foundryctl.status import read_cached_status, refresh_status, run_doctor
 from foundryctl.watchdog import set_desired_state
 
@@ -588,3 +590,132 @@ def tunnel_restart_cmd(
             url_str = f" | {tun.public_url}" if tun.public_url else ""
             err_str = f" | error={tun.error}" if tun.error else ""
             console.print(f"[green]Tunnel restarted[/green] (mode={tun.mode}, state={tun.state}{url_str}{err_str}).")
+
+
+@tunnel_app.command("setup-named")
+def tunnel_setup_named_cmd(
+    ctx: typer.Context,
+    hostname: str | None = typer.Option(
+        None,
+        "--hostname",
+        help="Public FQDN routed to FoundryVTT (e.g. vtt.example.com).",
+    ),
+    token_stdin: bool = typer.Option(
+        False,
+        "--token-stdin",
+        help="Read CLOUDFLARE_TUNNEL_TOKEN non-interactively from stdin.",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Output JSON."),
+) -> None:
+    """Guided setup for a permanent Cloudflare Zero Trust Named Tunnel."""
+    j = is_json(ctx, json_output)
+    with handle_errors(j):
+        paths = get_paths()
+        cfg = load_config(paths)
+        interactive = is_interactive_tty() and not j
+
+        if not interactive and (hostname is None or not token_stdin):
+            raise ConfigError(
+                "Non-interactive `foundryctl tunnel setup-named` requires both "
+                "`--hostname <fqdn>` and `--token-stdin`."
+            )
+
+        if interactive and (hostname is None or not token_stdin):
+            console.print(
+                Panel.fit(
+                    "Cloudflare Zero Trust Named Tunnel Setup\n"
+                    "1. Open Cloudflare Zero Trust Dashboard -> Networks -> Tunnels -> Create a tunnel (Cloudflared).\n"
+                    "2. Copy the tunnel connector token (the long value after `--token`).\n"
+                    f"3. Under Public Hostname, route your FQDN (e.g. vtt.example.com) to http://127.0.0.1:{cfg.server.port}.\n"
+                    "4. Enter the public hostname and connector token below.",
+                    title="foundryctl tunnel setup-named",
+                    border_style="cyan",
+                )
+            )
+
+        if hostname is None:
+            raw_hostname = typer.prompt(
+                "Public hostname (FQDN, e.g. vtt.example.com)",
+                default=cfg.tunnel.hostname or "",
+            )
+        else:
+            raw_hostname = hostname
+
+        clean_hostname = raw_hostname.strip().removeprefix("https://").removeprefix("http://").rstrip("/")
+        if (
+            not clean_hostname
+            or clean_hostname.startswith("-")
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean_hostname)
+            or not SAFE_HOSTNAME_RE.match(clean_hostname)
+        ):
+            raise ConfigError(
+                f"Invalid hostname {raw_hostname!r}: must be a valid public FQDN (e.g. vtt.example.com)."
+            )
+
+        if token_stdin:
+            raw_token = sys.stdin.read()
+        else:
+            raw_token = typer.prompt("Cloudflare Tunnel token", hide_input=True)
+
+        clean_token = raw_token.strip()
+        if not clean_token:
+            raise SecretError("CLOUDFLARE_TUNNEL_TOKEN cannot be empty.")
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean_token):
+            raise SecretError("CLOUDFLARE_TUNNEL_TOKEN must not contain whitespace or control characters.")
+
+        # Validate updated AppConfig BEFORE mutating secrets.env
+        updated_data = cfg.model_dump()
+        updated_data["tunnel"]["mode"] = "named"
+        updated_data["tunnel"]["hostname"] = clean_hostname
+        try:
+            updated_cfg = AppConfig.model_validate(updated_data)
+        except ValidationError as exc:
+            raise ConfigError(f"Invalid named tunnel configuration: {exc}") from exc
+
+        prev_token = load_secrets(paths).get("CLOUDFLARE_TUNNEL_TOKEN")
+        set_secret("CLOUDFLARE_TUNNEL_TOKEN", clean_token, paths)
+        try:
+            save_config(updated_cfg, paths)
+        except BaseException:
+            try:
+                if prev_token is not None:
+                    set_secret("CLOUDFLARE_TUNNEL_TOKEN", prev_token, paths)
+                else:
+                    unset_secret("CLOUDFLARE_TUNNEL_TOKEN", paths)
+            except Exception:
+                pass
+            raise
+
+        report = run_doctor(updated_cfg, paths)
+
+        public_url = f"https://{clean_hostname}"
+        next_steps = [
+            f"Confirm your Cloudflare Public Hostname routes {public_url} -> http://127.0.0.1:{updated_cfg.server.port}.",
+            "Run `foundryctl restart` (or `foundryctl start`) to activate the named tunnel.",
+            "Run `foundryctl session check` to verify external HTTPS and WebSocket reachability.",
+        ]
+        result: dict[str, Any] = {
+            "ok": True,
+            "mode": "named",
+            "hostname": clean_hostname,
+            "public_url": public_url,
+            "token_stored": True,
+            "doctor": report.model_dump(),
+            "next_steps": next_steps,
+        }
+        if j:
+            emit_json(result)
+        else:
+            console.print(
+                Panel.fit(
+                    f"Named tunnel configured for [bold green]{public_url}[/bold green]\n"
+                    f"Token stored securely in {paths.secrets_file} (0600).\n"
+                    f"Config updated in {paths.config_file}.",
+                    title="Named Tunnel Configured",
+                    border_style="green",
+                )
+            )
+            render_doctor_human(report)
+            console.print("[bold]Next steps:[/bold]")
+            for idx, step in enumerate(next_steps, 1):
+                console.print(f"  {idx}. {step}")

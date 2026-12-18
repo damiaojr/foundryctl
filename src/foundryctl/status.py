@@ -24,7 +24,7 @@ from foundryctl.models import (
 )
 from foundryctl.paths import FoundryPaths, atomic_write_json, get_paths, utc_now_iso
 from foundryctl.podman import check_podman_unshare, get_podman_version, get_server_status, get_tunnel_status
-from foundryctl.secrets import get_secrets_status, has_admin_key_configured, load_secrets, redact_data
+from foundryctl.secrets import get_secrets_status, has_admin_key_configured, load_secrets, redact, redact_data
 from foundryctl.watchdog import get_watchdog_status
 
 STATE_UPTIME_SKIP_WINDOW_SECONDS = 15.0
@@ -87,10 +87,11 @@ def _should_skip_state_write(existing: dict[str, Any], candidate: dict[str, Any]
 
     elapsed = (cand_ts - ex_ts).total_seconds()
     if 0.0 <= elapsed < STATE_UPTIME_SKIP_WINDOW_SECONDS:
-        if isinstance(ex_norm.get("server"), dict):
-            ex_norm["server"].pop("uptime_seconds", None)
-        if isinstance(cand_norm.get("server"), dict):
-            cand_norm["server"].pop("uptime_seconds", None)
+        for volatile_key in ("uptime_seconds", "memory_mb", "memory_limit_mb", "cpu_percent"):
+            if isinstance(ex_norm.get("server"), dict):
+                ex_norm["server"].pop(volatile_key, None)
+            if isinstance(cand_norm.get("server"), dict):
+                cand_norm["server"].pop(volatile_key, None)
         return ex_norm == cand_norm
 
     return ex_norm == cand_norm
@@ -448,6 +449,162 @@ def run_doctor(cfg: AppConfig | None = None, paths: FoundryPaths | None = None) 
             )
     except OSError as exc:
         checks.append(DoctorCheck(name="disk_space", status="error", message=f"Failed checking disk space: {exc}"))
+
+    # 5c. Backup freshness check
+    if config.backup.stale_warning_days > 0:
+        latest_bk_id: str | None = None
+        latest_bk_at: str | None = None
+        freshness_check: DoctorCheck | None = None
+
+        if config.backup.backend == "restic":
+            restic_ready = bool(
+                shutil.which("restic")
+                and config.backup.restic_repository
+                and sec_status["keys"].get("RESTIC_PASSWORD")
+            )
+            if not restic_ready:
+                freshness_check = DoctorCheck(
+                    name="backup_freshness",
+                    status="warn",
+                    message=(
+                        "Cannot check restic backup freshness until `restic`, "
+                        "`backup.restic_repository`, and `RESTIC_PASSWORD` are configured."
+                    ),
+                    remediation="Run `foundryctl backup restic-init --repo <uri>` and `foundryctl secrets set RESTIC_PASSWORD`.",
+                )
+            else:
+                from foundryctl.restic_backend import restic_snapshots
+
+                try:
+                    snaps = restic_snapshots(config, p, loaded_secrets)
+                except Exception as exc:
+                    freshness_check = DoctorCheck(
+                        name="backup_freshness",
+                        status="warn",
+                        message=f"Could not query restic snapshots for backup freshness: {redact(str(exc), loaded_secrets)}",
+                        remediation="Verify repository connectivity with `foundryctl backup list --backend restic`.",
+                    )
+                else:
+                    if snaps:
+                        latest_bk_id = snaps[0].id
+                        latest_bk_at = snaps[0].created_at
+        else:
+            bk_summary = get_backups_summary(p)
+            if bk_summary.count > 0:
+                latest_bk_id = bk_summary.last_backup_id
+                latest_bk_at = bk_summary.last_backup_at
+
+        if freshness_check is not None:
+            checks.append(freshness_check)
+        elif not latest_bk_id or not latest_bk_at:
+            checks.append(
+                DoctorCheck(
+                    name="backup_freshness",
+                    status="warn",
+                    message=(
+                        "No restic backups found yet."
+                        if config.backup.backend == "restic"
+                        else "No backups found yet."
+                    ),
+                    remediation="Run `foundryctl backup create --label baseline` to create a backup.",
+                )
+            )
+        else:
+            last_bk_dt = _parse_iso_timestamp(latest_bk_at)
+            if last_bk_dt is None:
+                checks.append(
+                    DoctorCheck(
+                        name="backup_freshness",
+                        status="warn",
+                        message=f"Could not parse timestamp for latest backup ({latest_bk_id}).",
+                        remediation="Run `foundryctl backup create` to take a fresh snapshot.",
+                    )
+                )
+            else:
+                age_days = (datetime.now(timezone.utc) - last_bk_dt).total_seconds() / 86400.0
+                if age_days > config.backup.stale_warning_days:
+                    checks.append(
+                        DoctorCheck(
+                            name="backup_freshness",
+                            status="warn",
+                            message=(
+                                f"Latest backup ({latest_bk_id}) is {age_days:.1f} days old "
+                                f"(exceeds {config.backup.stale_warning_days}-day threshold)."
+                            ),
+                            remediation="Run `foundryctl backup create` to take a fresh backup.",
+                        )
+                    )
+                else:
+                    checks.append(
+                        DoctorCheck(
+                            name="backup_freshness",
+                            status="ok",
+                            message=(
+                                f"Latest backup ({latest_bk_id}) is {max(0.0, age_days):.1f} days old "
+                                f"(within {config.backup.stale_warning_days}-day threshold)."
+                            ),
+                        )
+                    )
+    else:
+        checks.append(
+            DoctorCheck(
+                name="backup_freshness",
+                status="ok",
+                message="Backup freshness check disabled (`backup.stale_warning_days = 0`).",
+            )
+        )
+
+    # 5d. Restic backend prerequisites (only when backup.backend == "restic")
+    if config.backup.backend == "restic":
+        restic_bin = shutil.which("restic")
+        if restic_bin:
+            checks.append(DoctorCheck(name="restic_binary", status="ok", message=f"`restic` found at {restic_bin}."))
+        else:
+            checks.append(
+                DoctorCheck(
+                    name="restic_binary",
+                    status="error",
+                    message="`restic` is not installed or not in PATH.",
+                    remediation="Install restic (e.g. `sudo pacman -S restic`).",
+                )
+            )
+
+        if config.backup.restic_repository:
+            safe_repo = redact(config.backup.restic_repository, loaded_secrets)
+            checks.append(
+                DoctorCheck(
+                    name="restic_repository",
+                    status="ok",
+                    message=f"Restic repository configured ({safe_repo}).",
+                )
+            )
+        else:
+            checks.append(
+                DoctorCheck(
+                    name="restic_repository",
+                    status="error",
+                    message="backup.backend is 'restic' but backup.restic_repository is not configured.",
+                    remediation="Run `foundryctl backup restic-init --repo <uri>` or `foundryctl config set backup.restic_repository <uri>`.",
+                )
+            )
+
+        if sec_status["keys"].get("RESTIC_PASSWORD"):
+            checks.append(
+                DoctorCheck(
+                    name="restic_password",
+                    status="ok",
+                    message="RESTIC_PASSWORD is configured in secrets.env.",
+                )
+            )
+        else:
+            checks.append(
+                DoctorCheck(
+                    name="restic_password",
+                    status="error",
+                    message="RESTIC_PASSWORD is not configured in secrets.env.",
+                    remediation="Run `foundryctl secrets set RESTIC_PASSWORD`.",
+                )
+            )
 
     # 6. Port availability (warn only if port is busy while server is stopped)
     srv = get_server_status(config, probe_health=False) if podman_ver else ServerStatus()

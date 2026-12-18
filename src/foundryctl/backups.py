@@ -20,6 +20,7 @@ from foundryctl.paths import FoundryPaths, atomic_write_json, get_paths, stack_l
 from foundryctl.podman import get_image_digests, get_server_status, start_stack, stop_stack
 
 EXCLUDED_TOP_LEVEL = frozenset({"container_cache", "Logs"})
+WORLD_ONLY_REL_PATHS: tuple[Path, ...] = (Path("Config"), Path("Data") / "worlds")
 SAFE_LABEL_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
 SAFE_ARCHIVE_FILENAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*\.tar\.(?:gz|zst)$")
@@ -88,31 +89,47 @@ def _detect_foundry_version(data_dir: Path) -> str | None:
     return None
 
 
-def _estimate_data_size(data_dir: Path) -> int:
-    """Estimate total regular-file bytes under data_dir excluding container_cache, Logs, dot-entries, and symlinks."""
+def _walk_regular_size(target: Path) -> int:
+    """Return total regular-file bytes under *target*, skipping symlinks."""
+    if not target.exists() or target.is_symlink():
+        return 0
+    if target.is_file():
+        try:
+            return target.lstat().st_size
+        except OSError:
+            return 0
+    total = 0
+    if target.is_dir():
+        for root, dirs, files in os.walk(target, followlinks=False):
+            # Do not walk into symlinked subdirectories
+            dirs[:] = [d for d in dirs if not Path(root, d).is_symlink()]
+            for fname in files:
+                fpath = Path(root, fname)
+                if fpath.is_symlink():
+                    continue
+                try:
+                    total += fpath.lstat().st_size
+                except OSError:
+                    pass
+    return total
+
+
+def _estimate_data_size(data_dir: Path, *, world_only: bool = False) -> int:
+    """Estimate total regular-file bytes under data_dir (full or world-only), excluding cache/Logs/symlinks."""
     if not data_dir.exists():
         return 0
     total = 0
+    if world_only:
+        config_dir = data_dir / "Config"
+        total += _walk_regular_size(config_dir)
+        data_sub = data_dir / "Data"
+        if data_sub.exists() and not data_sub.is_symlink():
+            total += _walk_regular_size(data_sub / "worlds")
+        return total
     for entry in data_dir.iterdir():
         if entry.name in EXCLUDED_TOP_LEVEL or entry.name.startswith(".") or entry.is_symlink():
             continue
-        if entry.is_file():
-            try:
-                total += entry.lstat().st_size
-            except OSError:
-                pass
-        elif entry.is_dir():
-            for root, dirs, files in os.walk(entry, followlinks=False):
-                # Do not walk into symlinked subdirectories
-                dirs[:] = [d for d in dirs if not Path(root, d).is_symlink()]
-                for fname in files:
-                    fpath = Path(root, fname)
-                    if fpath.is_symlink():
-                        continue
-                    try:
-                        total += fpath.lstat().st_size
-                    except OSError:
-                        pass
+        total += _walk_regular_size(entry)
     return total
 
 
@@ -226,6 +243,7 @@ def create_backup(
     quiesce: bool = False,
     pin: bool = False,
     compression: Literal["gzip", "zstd"] | None = None,
+    world_only: bool = False,
     warnings: list[str] | None = None,
     _lock_held: bool = False,
 ) -> tuple[BackupMeta, list[str]]:
@@ -235,13 +253,14 @@ def create_backup(
 
     chosen_compression = compression or (cfg.backup.compression if cfg is not None else "gzip")
     write_mode, archive_ext = _tar_write_mode(chosen_compression)
+    scope: Literal["full", "world-only"] = "world-only" if world_only else "full"
 
     lock_cm = nullcontext() if _lock_held else stack_lock(p)
     backup_warnings: list[str] = []
 
     with lock_cm:
         # Preflight free-space check before stopping anything or allocating temp archives
-        estimated_bytes = _estimate_data_size(p.data_dir)
+        estimated_bytes = _estimate_data_size(p.data_dir, world_only=world_only)
         required_bytes = estimated_bytes + FREE_SPACE_MARGIN_BYTES
         free_bytes = shutil.disk_usage(p.backups_dir).free
         if free_bytes < required_bytes:
@@ -300,13 +319,30 @@ def create_backup(
             try:
                 with tarfile.open(tmp_path, mode=write_mode) as tar:
                     if p.data_dir.exists():
-                        for entry in sorted(p.data_dir.iterdir()):
-                            if entry.name in EXCLUDED_TOP_LEVEL or entry.name.startswith("."):
-                                continue
-                            if entry.is_symlink():
+                        if world_only:
+                            config_dir = p.data_dir / "Config"
+                            if config_dir.is_symlink():
                                 skipped_symlinks += 1
-                                continue
-                            tar.add(entry, arcname=entry.name, recursive=True, filter=_filter_member)
+                            elif config_dir.exists():
+                                tar.add(config_dir, arcname="Config", recursive=True, filter=_filter_member)
+
+                            data_sub = p.data_dir / "Data"
+                            if data_sub.is_symlink():
+                                skipped_symlinks += 1
+                            elif data_sub.exists():
+                                worlds_dir = data_sub / "worlds"
+                                if worlds_dir.is_symlink():
+                                    skipped_symlinks += 1
+                                elif worlds_dir.exists():
+                                    tar.add(worlds_dir, arcname="Data/worlds", recursive=True, filter=_filter_member)
+                        else:
+                            for entry in sorted(p.data_dir.iterdir()):
+                                if entry.name in EXCLUDED_TOP_LEVEL or entry.name.startswith("."):
+                                    continue
+                                if entry.is_symlink():
+                                    skipped_symlinks += 1
+                                    continue
+                                tar.add(entry, arcname=entry.name, recursive=True, filter=_filter_member)
                 os.chmod(tmp_path, 0o600)
                 os.replace(tmp_path, archive_path)
             except tarfile.CompressionError as exc:
@@ -369,6 +405,8 @@ def create_backup(
             compression=chosen_compression,
             image_digests=image_digests,
             warnings=list(backup_warnings),
+            scope=scope,
+            backend="tar",
         )
         atomic_write_json(meta_path, meta.model_dump(), mode=0o600)
 
@@ -502,6 +540,240 @@ def get_backup_meta(backup_id: str, paths: FoundryPaths | None = None) -> Backup
     return meta
 
 
+def atomic_swap_restored_data(
+    staging_dir: Path,
+    data_dir: Path,
+    *,
+    scope: Literal["full", "world-only"] = "full",
+    backup_id: str = "",
+) -> None:
+    """Atomically swap staged restored data into data_dir with rollback preservation on failure.
+
+    When scope == "world-only", only Config/ and Data/worlds/ are swapped, leaving
+    Data/modules, Data/systems, Data/ddb-images, Data/assets, container_cache, and Logs untouched.
+    """
+    rollback_dir = Path(tempfile.mkdtemp(prefix=".restore-rollback-", dir=str(data_dir.parent)))
+    preserve_rollback = False
+    try:
+        if scope == "world-only":
+            staged_rels = [rel for rel in WORLD_ONLY_REL_PATHS if (staging_dir / rel).exists()]
+            if not staged_rels:
+                raise BackupError(
+                    f"Backup archive {backup_id!r} contains no restorable world-only entries (Config or Data/worlds)."
+                )
+            existing_rels = [
+                rel
+                for rel in staged_rels
+                if (data_dir / rel).exists() or (data_dir / rel).is_symlink()
+            ]
+        else:
+            staged_rels = [
+                Path(entry.name)
+                for entry in sorted(staging_dir.iterdir())
+                if entry.name not in EXCLUDED_TOP_LEVEL and not entry.name.startswith(".")
+            ]
+            if not staged_rels:
+                raise BackupError(
+                    f"Backup archive {backup_id!r} contains no restorable top-level entries."
+                )
+            existing_rels = [
+                Path(entry.name)
+                for entry in sorted(data_dir.iterdir())
+                if entry.name not in EXCLUDED_TOP_LEVEL and not entry.name.startswith(".")
+            ]
+
+        moved_to_rollback: list[Path] = []
+        moved_in: list[Path] = []
+        try:
+            for rel in existing_rels:
+                dest = data_dir / rel
+                if dest.exists() or dest.is_symlink():
+                    rb_target = rollback_dir / rel
+                    rb_target.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(dest, rb_target)
+                    moved_to_rollback.append(rel)
+
+            for rel in staged_rels:
+                target = data_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(staging_dir / rel, target)
+                moved_in.append(rel)
+        except BaseException as exc:
+            # Roll back any partially swapped entries and attempt to restore EVERY original entry
+            rollback_errors: list[str] = []
+            for rel in reversed(moved_in):
+                cur = data_dir / rel
+                if cur.exists() or cur.is_symlink():
+                    try:
+                        stage_target = staging_dir / rel
+                        stage_target.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(cur, stage_target)
+                    except OSError as rm_exc:
+                        try:
+                            if cur.is_dir() and not cur.is_symlink():
+                                shutil.rmtree(cur)
+                            else:
+                                cur.unlink(missing_ok=True)
+                        except OSError as rm2_exc:
+                            rollback_errors.append(f"cleanup {rel}: {rm_exc} / {rm2_exc}")
+            for rel in reversed(moved_to_rollback):
+                orig = rollback_dir / rel
+                if orig.exists() or orig.is_symlink():
+                    try:
+                        restore_target = data_dir / rel
+                        restore_target.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(orig, restore_target)
+                    except OSError as rb_exc:
+                        rollback_errors.append(f"restore {rel}: {rb_exc}")
+
+            if rollback_errors:
+                preserve_rollback = True
+                raise BackupError(
+                    f"Failed atomically swapping restored backup {backup_id!r} ({exc}); "
+                    f"rollback encountered errors ({'; '.join(rollback_errors)}). "
+                    f"Original data preserved at {rollback_dir}."
+                ) from exc
+            if isinstance(exc, OSError):
+                raise BackupError(f"Failed atomically swapping restored backup {backup_id!r}: {exc}") from exc
+            raise
+    finally:
+        if not preserve_rollback:
+            shutil.rmtree(rollback_dir, ignore_errors=True)
+
+
+def verify_backup(
+    backup_id: str,
+    cfg: AppConfig | None = None,
+    paths: FoundryPaths | None = None,
+    secrets: dict[str, str] | None = None,
+    *,
+    backend: Literal["tar", "restic"] | None = None,
+) -> dict[str, Any]:
+    """Verify archive/sidecar existence, SHA-256 integrity, tar safety, and Foundry contents."""
+    p = paths or get_paths()
+    chosen_backend = backend or (cfg.backup.backend if cfg is not None else "tar")
+    if chosen_backend == "restic":
+        from foundryctl.restic_backend import restic_check
+
+        return restic_check(cfg or AppConfig(), p, secrets, snapshot_id=backup_id)
+
+    errors: list[str] = []
+    worlds_set: set[str] = set()
+    has_config = False
+    members_count = 0
+    size_bytes = 0
+    sha256_ok = False
+    actual_sha256: str | None = None
+
+    try:
+        clean_id, archive_path, meta = _resolve_backup(backup_id, p)
+    except BackupError as exc:
+        return {
+            "ok": False,
+            "backup_id": backup_id,
+            "backend": "tar",
+            "scope": "full",
+            "archive": None,
+            "size_bytes": 0,
+            "sha256": None,
+            "sha256_ok": False,
+            "members_count": 0,
+            "has_config": False,
+            "worlds_found": [],
+            "errors": [str(exc)],
+        }
+
+    scope: Literal["full", "world-only"] = meta.scope if meta is not None else "full"
+
+    if meta is None:
+        errors.append(f"Backup {clean_id!r} is missing its .json SHA-256 verification sidecar.")
+    elif not meta.sha256:
+        errors.append(f"Backup {clean_id!r} metadata sidecar is missing a sha256 digest.")
+
+    try:
+        size_bytes = archive_path.stat().st_size
+        actual_sha256 = _sha256_file(archive_path)
+    except OSError as exc:
+        errors.append(f"Failed reading archive {archive_path.name}: {exc}")
+
+    if meta is not None and meta.sha256 and actual_sha256 is not None:
+        if actual_sha256 == meta.sha256:
+            sha256_ok = True
+        else:
+            errors.append(
+                f"SHA-256 mismatch for backup {clean_id!r}: expected {meta.sha256}, got {actual_sha256}"
+            )
+
+    members: list[tarfile.TarInfo] = []
+    try:
+        read_mode = _tar_read_mode(archive_path)
+        with tarfile.open(archive_path, mode=read_mode) as tar:
+            members = validate_tar_members(tar, p.data_dir)
+    except (tarfile.TarError, BackupError, OSError) as exc:
+        errors.append(f"Invalid or corrupted backup archive {archive_path.name}: {exc}")
+
+    members_count = len(members)
+    if not any("Invalid or corrupted backup archive" in e for e in errors):
+        if members_count == 0:
+            errors.append(f"Backup archive {clean_id!r} is empty (0 members).")
+        else:
+            has_restorable = False
+            for member in members:
+                parts = PurePosixPath(member.name).parts
+                if not parts:
+                    continue
+                if parts[0] not in EXCLUDED_TOP_LEVEL and not parts[0].startswith("."):
+                    has_restorable = True
+                if parts[0] == "Config":
+                    has_config = True
+                if (
+                    len(parts) == 4
+                    and parts[0] == "Data"
+                    and parts[1] == "worlds"
+                    and parts[3] == "world.json"
+                    and member.isfile()
+                ):
+                    worlds_set.add(parts[2])
+            if not has_restorable:
+                errors.append(f"Backup archive {clean_id!r} contains no restorable entries.")
+
+    return {
+        "ok": len(errors) == 0,
+        "backup_id": meta.id if meta else clean_id,
+        "backend": "tar",
+        "scope": scope,
+        "archive": str(archive_path),
+        "size_bytes": size_bytes,
+        "sha256": actual_sha256,
+        "sha256_ok": sha256_ok,
+        "members_count": members_count,
+        "has_config": has_config,
+        "worlds_found": sorted(worlds_set),
+        "errors": errors,
+    }
+
+
+def _infer_scope_from_members(members: list[tarfile.TarInfo]) -> Literal["full", "world-only"]:
+    """Infer backup scope from validated tar members when metadata sidecar is absent (--allow-unverified)."""
+    top_levels: set[str] = set()
+    data_children: set[str] = set()
+    for member in members:
+        parts = PurePosixPath(member.name).parts
+        if not parts:
+            continue
+        top = parts[0]
+        if top in EXCLUDED_TOP_LEVEL or top.startswith("."):
+            continue
+        top_levels.add(top)
+        if top == "Data" and len(parts) >= 2:
+            data_children.add(parts[1])
+    if not top_levels or not top_levels.issubset({"Config", "Data"}):
+        return "full"
+    if "Data" in top_levels:
+        return "world-only" if data_children == {"worlds"} else "full"
+    return "world-only"
+
+
 def restore_backup(
     backup_id: str,
     cfg: AppConfig | None = None,
@@ -517,19 +789,20 @@ def restore_backup(
     with stack_lock(p):
         clean_id, archive_path, meta = _resolve_backup(backup_id, p)
 
-        if meta is None or not meta.sha256:
-            if not allow_unverified:
-                raise BackupError(
-                    f"Backup {clean_id!r} is missing its .json SHA-256 verification sidecar. "
-                    "Pass --allow-unverified to restore without integrity verification."
-                )
+        has_expected_sha256 = bool(meta is not None and meta.sha256)
+        if not has_expected_sha256 and not allow_unverified:
+            raise BackupError(
+                f"Backup {clean_id!r} is missing its .json SHA-256 verification sidecar. "
+                "Pass --allow-unverified to restore without integrity verification."
+            )
 
         # Verify SHA-256 integrity
         actual_sha256 = _sha256_file(archive_path)
-        if meta is not None and actual_sha256 != meta.sha256:
+        if has_expected_sha256 and meta is not None and actual_sha256 != meta.sha256:
             raise BackupError(
                 f"SHA-256 mismatch for backup {clean_id!r}: expected {meta.sha256}, got {actual_sha256}"
             )
+        verified = bool(has_expected_sha256 and meta is not None and actual_sha256 == meta.sha256)
 
         read_mode = _tar_read_mode(archive_path)
 
@@ -540,26 +813,35 @@ def restore_backup(
         except tarfile.TarError as exc:
             raise BackupError(f"Invalid backup archive {archive_path.name}: {exc}") from exc
 
-        # Create pre-restore safety backup if data_dir is non-empty
-        pre_backup_id: str | None = None
-        has_existing_data = any(
-            entry.name not in EXCLUDED_TOP_LEVEL and not entry.name.startswith(".")
-            for entry in p.data_dir.iterdir()
+        scope: Literal["full", "world-only"] = (
+            meta.scope if meta is not None else _infer_scope_from_members(members)
         )
+
+        # Create pre-restore safety backup if data_dir has existing data in scope
+        pre_backup_id: str | None = None
+        if scope == "world-only":
+            has_existing_data = any(
+                (p.data_dir / rel).exists() or (p.data_dir / rel).is_symlink()
+                for rel in WORLD_ONLY_REL_PATHS
+            )
+        else:
+            has_existing_data = any(
+                entry.name not in EXCLUDED_TOP_LEVEL and not entry.name.startswith(".")
+                for entry in p.data_dir.iterdir()
+            )
         if not no_pre_backup and has_existing_data:
             pre_meta, _ = create_backup(
                 cfg=None,
                 paths=p,
                 label="pre-restore",
                 prune=False,
+                world_only=(scope == "world-only"),
                 _lock_held=True,
             )
             pre_backup_id = pre_meta.id
 
         # Extract into a sibling staging dir inside data_dir.parent (same filesystem for atomic os.replace)
         staging_dir = Path(tempfile.mkdtemp(prefix=".restore-stage-", dir=str(p.data_dir.parent)))
-        rollback_dir = Path(tempfile.mkdtemp(prefix=".restore-rollback-", dir=str(p.data_dir.parent)))
-        preserve_rollback = False
         try:
             try:
                 with tarfile.open(archive_path, mode=read_mode) as tar:
@@ -569,80 +851,17 @@ def restore_backup(
             except (tarfile.TarError, OSError) as exc:
                 raise BackupError(f"Failed extracting backup {clean_id!r}: {exc}") from exc
 
-            # Identify restorable top-level entries from staging_dir; reject empty archives
-            staged_names = [
-                entry.name
-                for entry in sorted(staging_dir.iterdir())
-                if entry.name not in EXCLUDED_TOP_LEVEL and not entry.name.startswith(".")
-            ]
-            if not staged_names:
-                raise BackupError(
-                    f"Backup archive {clean_id!r} contains no restorable top-level entries."
-                )
-
-            # Move ALL existing non-excluded top-level entries out to rollback_dir (preserving container_cache/Logs)
-            existing_names = [
-                entry.name
-                for entry in sorted(p.data_dir.iterdir())
-                if entry.name not in EXCLUDED_TOP_LEVEL and not entry.name.startswith(".")
-            ]
-
-            moved_to_rollback: list[str] = []
-            moved_in: list[str] = []
-            try:
-                for name in existing_names:
-                    dest = p.data_dir / name
-                    if dest.exists() or dest.is_symlink():
-                        os.replace(dest, rollback_dir / name)
-                        moved_to_rollback.append(name)
-
-                for name in staged_names:
-                    os.replace(staging_dir / name, p.data_dir / name)
-                    moved_in.append(name)
-            except BaseException as exc:
-                # Roll back any partially swapped entries and attempt to restore EVERY original entry
-                rollback_errors: list[str] = []
-                for name in reversed(moved_in):
-                    cur = p.data_dir / name
-                    if cur.exists() or cur.is_symlink():
-                        try:
-                            os.replace(cur, staging_dir / name)
-                        except OSError as rm_exc:
-                            try:
-                                if cur.is_dir() and not cur.is_symlink():
-                                    shutil.rmtree(cur)
-                                else:
-                                    cur.unlink(missing_ok=True)
-                            except OSError as rm2_exc:
-                                rollback_errors.append(f"cleanup {name}: {rm_exc} / {rm2_exc}")
-                for name in reversed(moved_to_rollback):
-                    orig = rollback_dir / name
-                    if orig.exists() or orig.is_symlink():
-                        try:
-                            os.replace(orig, p.data_dir / name)
-                        except OSError as rb_exc:
-                            rollback_errors.append(f"restore {name}: {rb_exc}")
-
-                if rollback_errors:
-                    preserve_rollback = True
-                    raise BackupError(
-                        f"Failed atomically swapping restored backup {clean_id!r} ({exc}); "
-                        f"rollback encountered errors ({'; '.join(rollback_errors)}). "
-                        f"Original data preserved at {rollback_dir}."
-                    ) from exc
-                if isinstance(exc, OSError):
-                    raise BackupError(f"Failed atomically swapping restored backup {clean_id!r}: {exc}") from exc
-                raise
+            atomic_swap_restored_data(staging_dir, p.data_dir, scope=scope, backup_id=clean_id)
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
-            if not preserve_rollback:
-                shutil.rmtree(rollback_dir, ignore_errors=True)
 
         return {
             "restored_id": meta.id if meta else clean_id,
             "archive": str(archive_path),
             "sha256": actual_sha256,
-            "verified": meta is not None,
+            "verified": verified,
+            "scope": scope,
+            "backend": "tar",
             "entries_extracted": len(members),
             "pre_restore_backup_id": pre_backup_id,
         }

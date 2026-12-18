@@ -1,8 +1,10 @@
-"""Hermetic XDG and HOME fixtures for foundryctl tests."""
+"""Hermetic XDG, HOME, and offline RFC 2606 DNS fixtures for foundryctl tests."""
 
 from __future__ import annotations
 
+import socket
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -23,6 +25,22 @@ def isolated_xdg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FoundryPath
     monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg))
     monkeypatch.setenv("XDG_DATA_HOME", str(data))
     monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    # Isolate sysfs power supply default from host laptop battery state
+    monkeypatch.setattr("foundryctl.watchdog.DEFAULT_POWER_SYSFS_ROOT", tmp_path / "sysfs_power_empty")
     paths = get_paths()
     paths.ensure_dirs()
     return paths
+
+
+@pytest.fixture(autouse=True)
+def offline_example_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve RFC 2606 example.org/example.com deterministically offline in foundry_data SSRF checks."""
+    real_getaddrinfo = socket.getaddrinfo
+
+    def _fake_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        host_str = str(host or "").strip().lower().rstrip(".")
+        if host_str in {"example.org", "example.com"} or host_str.endswith((".example.org", ".example.com")):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr("foundryctl.foundry_data.socket.getaddrinfo", _fake_getaddrinfo)

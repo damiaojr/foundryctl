@@ -19,6 +19,7 @@ ALLOWED_SECRET_KEYS: tuple[str, ...] = (
     "FOUNDRY_ADMIN_KEY",
     "FOUNDRY_LICENSE_KEY",
     "CLOUDFLARE_TUNNEL_TOKEN",
+    "RESTIC_PASSWORD",
 )
 ALLOWED_SECRET_KEY_SET = frozenset(ALLOWED_SECRET_KEYS)
 # Keys whose values should be scrubbed from logs/diagnostics (excludes FOUNDRY_USERNAME to avoid corrupting logs).
@@ -29,6 +30,7 @@ REDACTED_SECRET_KEYS = frozenset(
         "FOUNDRY_ADMIN_KEY",
         "FOUNDRY_LICENSE_KEY",
         "CLOUDFLARE_TUNNEL_TOKEN",
+        "RESTIC_PASSWORD",
     }
 )
 

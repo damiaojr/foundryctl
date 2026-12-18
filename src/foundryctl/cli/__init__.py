@@ -5,6 +5,7 @@ from __future__ import annotations
 import typer
 
 from foundryctl.cli.agent import agent_app
+from foundryctl.cli.assets import assets_app
 from foundryctl.cli.backups import backup_app
 from foundryctl.cli.common import console, err_console
 from foundryctl.cli.config_cmd import config_app, secrets_app
@@ -68,6 +69,7 @@ app.add_typer(watchdog_app, name="watchdog")
 app.add_typer(agent_app, name="agent")
 app.add_typer(skill_app, name="skill")
 app.add_typer(session_app, name="session")
+app.add_typer(assets_app, name="assets")
 
 
 def main() -> None:
@@ -91,4 +93,5 @@ __all__ = [
     "agent_app",
     "skill_app",
     "session_app",
+    "assets_app",
 ]

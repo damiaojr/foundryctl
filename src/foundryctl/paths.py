@@ -85,6 +85,10 @@ class FoundryPaths:
         return self.state_dir / "last-diagnosis.json"
 
     @property
+    def last_diagnosis_md_file(self) -> Path:
+        return self.state_dir / "last-diagnosis.md"
+
+    @property
     def stack_lock_file(self) -> Path:
         return self.runtime_dir / "stack.lock"
 

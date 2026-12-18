@@ -548,7 +548,7 @@ def test_watchdog_tunnel_only_recovery_quick_url_notification_and_wake_grace(
     set_desired_state("running", isolated_xdg)
 
     healthy_srv = ServerStatus(state="running", healthy=True, uptime_seconds=500, active_users=2)
-    unhealthy_srv = ServerStatus(state="running", healthy=False, error="timeout")
+    unhealthy_srv = ServerStatus(state="running", healthy=False, uptime_seconds=500, error="timeout")
     old_tun = TunnelStatus(
         enabled=True,
         mode="quick",
@@ -741,3 +741,576 @@ def test_watchdog_tunnel_only_recovery_quick_url_notification_and_wake_grace(
     )
     assert t_not_conn["action"] == "restarted_tunnel"
     assert notifs == []
+
+
+def test_watchdog_startup_grace_suppresses_boot_degraded_tunnel(
+    isolated_xdg: FoundryPaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = AppConfig()
+    cfg.watchdog.startup_grace_seconds = 30
+    cfg.watchdog.backoff_base_seconds = 1
+    set_desired_state("running", isolated_xdg)
+
+    booting_srv = ServerStatus(state="running", healthy=True, uptime_seconds=5)
+    degraded_tun = TunnelStatus(enabled=True, mode="quick", state="degraded", error="HTTP 503")
+    connected_tun = TunnelStatus(
+        enabled=True,
+        mode="quick",
+        state="connected",
+        public_url="https://boot-ok-1.trycloudflare.com",
+    )
+
+    cur: dict[str, Any] = {"srv": booting_srv, "tun": degraded_tun}
+    restarts: list[str] = []
+    clock = {"wall": 1_700_000_000.0, "mono": 50.0}
+
+    monkeypatch.setattr("foundryctl.watchdog.get_server_status", lambda c, probe_health=True: cur["srv"])
+    monkeypatch.setattr("foundryctl.watchdog.get_tunnel_status", lambda c, secrets=None: cur["tun"])
+    monkeypatch.setattr("foundryctl.status.get_server_status", lambda c, probe_health=True: cur["srv"])
+    monkeypatch.setattr("foundryctl.status.get_tunnel_status", lambda c, secrets=None: cur["tun"])
+    monkeypatch.setattr(
+        "foundryctl.watchdog.restart_tunnel",
+        lambda c, p, secrets=None, wait=True: (restarts.append("tunnel"), connected_tun)[1],
+    )
+    monkeypatch.setattr(
+        "foundryctl.watchdog.restart_stack",
+        lambda c, p, wait=True: (restarts.append("stack"), (cur["srv"], connected_tun))[1],
+    )
+
+    # Tick 1: boot-time HTTP 503 inside startup_grace_seconds -> suppressed, no incident, no restart, no log noise
+    t1 = watchdog_tick(
+        cfg,
+        isolated_xdg,
+        sleep_fn=lambda _s: None,
+        wall_clock_fn=lambda: clock["wall"],
+        mono_clock_fn=lambda: clock["mono"],
+    )
+    assert t1["action"] == "startup_grace"
+    assert t1["incident"] is None
+    assert restarts == []
+    st = load_watchdog_state(isolated_xdg)
+    assert st.restart_count == 0
+    assert st.active_incident is None
+    assert st.last_incident is None
+    assert st.last_incident_at is None
+    if isolated_xdg.watchdog_log_file.exists():
+        assert "Unexpected failure" not in isolated_xdg.watchdog_log_file.read_text(encoding="utf-8")
+
+    # Tick 2: server not healthy yet while still within startup grace -> also suppressed
+    clock["wall"] += 5.0
+    clock["mono"] += 5.0
+    cur["srv"] = ServerStatus(state="running", healthy=False, uptime_seconds=10, error="starting up")
+    cur["tun"] = TunnelStatus(enabled=True, mode="quick", state="starting")
+    t2 = watchdog_tick(
+        cfg,
+        isolated_xdg,
+        sleep_fn=lambda _s: None,
+        wall_clock_fn=lambda: clock["wall"],
+        mono_clock_fn=lambda: clock["mono"],
+    )
+    assert t2["action"] == "startup_grace"
+    assert restarts == []
+    st = load_watchdog_state(isolated_xdg)
+    assert st.restart_count == 0
+    assert st.active_incident is None
+    assert st.last_incident is None
+
+    # Tick 3: past startup grace (uptime=35 >= 30) and tunnel still degraded -> real incident + tunnel restart
+    clock["wall"] += 25.0
+    clock["mono"] += 25.0
+    cur["srv"] = ServerStatus(state="running", healthy=True, uptime_seconds=35)
+    cur["tun"] = degraded_tun
+    t3 = watchdog_tick(
+        cfg,
+        isolated_xdg,
+        sleep_fn=lambda _s: None,
+        wall_clock_fn=lambda: clock["wall"],
+        mono_clock_fn=lambda: clock["mono"],
+    )
+    assert t3["action"] == "restarted_tunnel"
+    assert restarts == ["tunnel"]
+    st = load_watchdog_state(isolated_xdg)
+    assert st.restart_count == 1
+    assert st.active_incident is not None and "tunnel=degraded" in st.active_incident
+    assert st.last_incident == st.active_incident
+    assert st.last_incident_at is not None
+    assert st.last_incident_resolved_at is None
+
+
+def test_watchdog_active_incident_lifecycle_and_auto_clear(
+    isolated_xdg: FoundryPaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rich.console import Console
+
+    from foundryctl.cli import common as cli_common
+    from foundryctl.status import refresh_status
+
+    cfg = AppConfig()
+    cfg.watchdog.startup_grace_seconds = 30
+    cfg.watchdog.backoff_base_seconds = 1
+    cfg.watchdog.max_restarts = 3
+    set_desired_state("running", isolated_xdg)
+
+    healthy_srv = ServerStatus(state="running", healthy=True, uptime_seconds=120)
+    crashed_srv = ServerStatus(state="error", healthy=False, uptime_seconds=120, error="exit 137")
+    ok_tun = TunnelStatus(enabled=True, mode="quick", state="connected", public_url="https://ok-1.trycloudflare.com")
+    cur: dict[str, Any] = {"srv": crashed_srv, "tun": ok_tun}
+    clock = {"wall": 1_700_000_000.0, "mono": 100.0}
+
+    monkeypatch.setattr("foundryctl.watchdog.get_server_status", lambda c, probe_health=True: cur["srv"])
+    monkeypatch.setattr("foundryctl.watchdog.get_tunnel_status", lambda c, secrets=None: cur["tun"])
+    monkeypatch.setattr("foundryctl.status.get_server_status", lambda c, probe_health=True: cur["srv"])
+    monkeypatch.setattr("foundryctl.status.get_tunnel_status", lambda c, secrets=None: cur["tun"])
+    monkeypatch.setattr("foundryctl.watchdog.restart_stack", lambda c, p, wait=True: (healthy_srv, ok_tun))
+
+    # 1. Real incident sets active_incident, last_incident, last_incident_at; clears resolved_at & healthy_streak
+    t_inc = watchdog_tick(
+        cfg,
+        isolated_xdg,
+        sleep_fn=lambda _s: None,
+        wall_clock_fn=lambda: clock["wall"],
+        mono_clock_fn=lambda: clock["mono"],
+    )
+    assert t_inc["action"] == "restarted"
+    st = load_watchdog_state(isolated_xdg)
+    assert st.active_incident is not None and "exit 137" in st.active_incident
+    assert st.last_incident == st.active_incident
+    assert st.last_incident_at is not None
+    assert st.last_incident_resolved_at is None
+    assert st.healthy_streak == 0
+    incident_ts = st.last_incident_at
+    incident_text = st.last_incident
+
+    # status.py wires all 4 fields and human CLI renders active_incident
+    payload = refresh_status(cfg, isolated_xdg, probe_health=True)
+    assert payload.watchdog.active_incident == incident_text
+    assert payload.watchdog.last_incident == incident_text
+    assert payload.watchdog.last_incident_at == incident_ts
+    assert payload.watchdog.last_incident_resolved_at is None
+    buf_console = Console(record=True, width=160)
+    monkeypatch.setattr(cli_common, "console", buf_console)
+    cli_common.render_status_human(payload)
+    assert "exit 137" in buf_console.export_text()
+
+    # 2. First healthy tick increments healthy_streak to 1; active_incident still active until 2 consecutive healthy ticks
+    cur["srv"] = healthy_srv
+    clock["wall"] += 15.0
+    clock["mono"] += 15.0
+    t_h1 = watchdog_tick(
+        cfg,
+        isolated_xdg,
+        sleep_fn=lambda _s: None,
+        wall_clock_fn=lambda: clock["wall"],
+        mono_clock_fn=lambda: clock["mono"],
+    )
+    assert t_h1["action"] == "healthy"
+    st = load_watchdog_state(isolated_xdg)
+    assert st.healthy_streak == 1
+    assert st.active_incident == incident_text
+    assert st.last_incident_resolved_at is None
+
+    # 3. Second consecutive healthy tick clears active_incident, sets last_incident_resolved_at, preserves last_incident
+    clock["wall"] += 15.0
+    clock["mono"] += 15.0
+    t_h2 = watchdog_tick(
+        cfg,
+        isolated_xdg,
+        sleep_fn=lambda _s: None,
+        wall_clock_fn=lambda: clock["wall"],
+        mono_clock_fn=lambda: clock["mono"],
+    )
+    assert t_h2["action"] == "healthy"
+    st = load_watchdog_state(isolated_xdg)
+    assert st.healthy_streak == 2
+    assert st.active_incident is None
+    assert st.last_incident == incident_text
+    assert st.last_incident_at == incident_ts
+    assert st.last_incident_resolved_at is not None
+    resolved_ts = st.last_incident_resolved_at
+
+    # 4. Third healthy tick does not overwrite last_incident_resolved_at
+    clock["wall"] += 15.0
+    clock["mono"] += 15.0
+    watchdog_tick(
+        cfg,
+        isolated_xdg,
+        sleep_fn=lambda _s: None,
+        wall_clock_fn=lambda: clock["wall"],
+        mono_clock_fn=lambda: clock["mono"],
+    )
+    assert load_watchdog_state(isolated_xdg).last_incident_resolved_at == resolved_ts
+
+    # status.py reflects resolved state and human output hides resolved ghost incident
+    payload_ok = refresh_status(cfg, isolated_xdg, probe_health=True)
+    assert payload_ok.watchdog.active_incident is None
+    assert payload_ok.watchdog.last_incident == incident_text
+    assert payload_ok.watchdog.last_incident_at == incident_ts
+    assert payload_ok.watchdog.last_incident_resolved_at == resolved_ts
+    buf_console2 = Console(record=True, width=160)
+    monkeypatch.setattr(cli_common, "console", buf_console2)
+    cli_common.render_status_human(payload_ok)
+    assert "incident=" not in buf_console2.export_text()
+
+    # 5. Intentional stop clears active_incident immediately while preserving last_incident
+    cur["srv"] = crashed_srv
+    clock["wall"] += 15.0
+    clock["mono"] += 15.0
+    watchdog_tick(
+        cfg,
+        isolated_xdg,
+        sleep_fn=lambda _s: None,
+        wall_clock_fn=lambda: clock["wall"],
+        mono_clock_fn=lambda: clock["mono"],
+    )
+    assert load_watchdog_state(isolated_xdg).active_incident is not None
+    set_desired_state("stopped", isolated_xdg)
+    st_stopped = load_watchdog_state(isolated_xdg)
+    assert st_stopped.active_incident is None
+    assert st_stopped.last_incident is not None
+
+
+def test_agent_structured_json_diagnosis_fenced_and_markdown_fallback(
+    isolated_xdg: FoundryPaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from foundryctl.status import refresh_status
+
+    cfg = AppConfig()
+    set_secret("FOUNDRY_PASSWORD", "diag_secret_pw_777", isolated_xdg)
+    monkeypatch.setattr("foundryctl.agent.shutil.which", lambda name: "/usr/bin/agy" if name == "agy" else None)
+    monkeypatch.setattr(
+        "foundryctl.status.get_server_status",
+        lambda c, probe_health=True: ServerStatus(state="running", healthy=True, uptime_seconds=60),
+    )
+    monkeypatch.setattr(
+        "foundryctl.status.get_tunnel_status",
+        lambda c, secrets=None: TunnelStatus(enabled=True, mode="quick", state="connected"),
+    )
+
+    agy_calls: list[tuple[list[str], dict[str, Any]]] = []
+    responses: list[str] = [
+        # 1. Clean structured JSON inside agy --output-format json wrapper
+        json.dumps(
+            {
+                "conversation_id": "conv-json-1",
+                "result": json.dumps(
+                    {
+                        "status": "degraded",
+                        "headline": "Cloudflare Quick Tunnel returning 503",
+                        "root_cause": "Origin port 30000 refused connection with diag_secret_pw_777.",
+                        "actions": [
+                            "Run foundryctl status --refresh",
+                            "Restart tunnel with diag_secret_pw_777 scrubbed",
+                            "Inspect server logs with foundryctl logs -s server",
+                            "Verify local health endpoint",
+                            "Extra 5th action should be capped",
+                        ],
+                    }
+                ),
+            }
+        ),
+        # 2. Markdown-fenced JSON inside agy wrapper
+        json.dumps(
+            {
+                "conversation_id": "conv-fence-2",
+                "result": (
+                    "Here is the diagnosis:\n```json\n"
+                    + json.dumps(
+                        {
+                            "status": "critical",
+                            "headline": "Container OOM killed (exit 137)",
+                            "root_cause": "FoundryVTT exceeded 1536m memory limit while loading modules.",
+                            "actions": [
+                                "Increase server.memory_limit via foundryctl config set",
+                                "Disable heavy unused modules",
+                            ],
+                        }
+                    )
+                    + "\n```"
+                ),
+            }
+        ),
+        # 3. Messy Markdown fallback (no JSON) with > 400 chars and long words to verify clean word-boundary truncation
+        json.dumps(
+            {
+                "conversation_id": "conv-md-3",
+                "result": (
+                    "### Diagnosis Summary\n"
+                    "**FoundryVTT** encountered a **disk space** issue on `/var/lib` with `diag_secret_pw_777`. "
+                    + ("Repeated storage pressure warning across backup volumes and journal files " * 8)
+                    + "supercalifragilisticexpialidocious.\n\n"
+                    "### Recommended Actions\n"
+                    "- Free disk space and prune old backups\n"
+                    "- Run `foundryctl doctor` to verify\n"
+                ),
+            }
+        ),
+    ]
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        agy_calls.append((cmd, kwargs))
+        return _fake_completed(stdout=responses.pop(0))
+
+    monkeypatch.setattr("foundryctl.agent.subprocess.run", fake_run)
+
+    # Case 1: Clean JSON
+    rec1 = diagnose(cfg, isolated_xdg, reason="Tunnel 503", context={"server_logs": "503"})
+    cmd1, kw1 = agy_calls[0]
+    assert "--json-schema" in cmd1
+    schema_arg = cmd1[cmd1.index("--json-schema") + 1]
+    schema_parsed = json.loads(schema_arg)
+    assert set(schema_parsed["required"]) == {"status", "headline", "root_cause", "actions"}
+    assert "valid JSON object" in kw1["input"]
+
+    assert rec1["status"] == "degraded"
+    assert rec1["headline"] == "Cloudflare Quick Tunnel returning 503"
+    assert "diag_secret_pw_777" not in rec1["summary"]
+    assert "[REDACTED]" in rec1["summary"]
+    assert "###" not in rec1["summary"] and "**" not in rec1["summary"]
+    assert len(rec1["summary"]) <= 400
+    assert len(rec1["actions"]) == 4
+    assert all("diag_secret_pw_777" not in a for a in rec1["actions"])
+    assert any("[REDACTED]" in a for a in rec1["actions"])
+
+    # last-diagnosis.md written with 0600 and redacted
+    assert isolated_xdg.last_diagnosis_md_file.exists()
+    assert stat.S_IMODE(os.stat(isolated_xdg.last_diagnosis_md_file).st_mode) == 0o600
+    md1 = isolated_xdg.last_diagnosis_md_file.read_text(encoding="utf-8")
+    assert "diag_secret_pw_777" not in md1
+    assert "[REDACTED]" in md1
+    assert "Cloudflare Quick Tunnel returning 503" in md1
+
+    # Wired into AgentStatus and StatusPayload / state.json
+    st_payload = refresh_status(cfg, isolated_xdg, probe_health=True)
+    assert st_payload.agent.last_diagnosis_status == "degraded"
+    assert st_payload.agent.last_diagnosis_actions == rec1["actions"]
+    state_json = json.loads(isolated_xdg.state_file.read_text(encoding="utf-8"))
+    assert state_json["agent"]["last_diagnosis_status"] == "degraded"
+    assert state_json["agent"]["last_diagnosis_actions"] == rec1["actions"]
+
+    # Case 2: Fenced JSON
+    rec2 = diagnose(cfg, isolated_xdg, reason="OOM", context={"server_logs": "killed"})
+    assert rec2["status"] == "critical"
+    assert rec2["headline"] == "Container OOM killed (exit 137)"
+    assert rec2["summary"] == (
+        "Container OOM killed (exit 137) — FoundryVTT exceeded 1536m memory limit while loading modules."
+    )
+    assert rec2["actions"] == [
+        "Increase server.memory_limit via foundryctl config set",
+        "Disable heavy unused modules",
+    ]
+    ag2 = get_agent_status(cfg, isolated_xdg)
+    assert ag2.last_diagnosis_status == "critical"
+    assert ag2.last_diagnosis_actions == rec2["actions"]
+
+    # Case 3: Messy Markdown fallback -> stripped, <= 400 chars, no mid-word cut, redacted md report
+    rec3 = diagnose(cfg, isolated_xdg, reason="Disk full", context={"server_logs": "ENOSPC"})
+    assert rec3["status"] == "unknown"
+    assert "###" not in rec3["summary"]
+    assert "**" not in rec3["summary"]
+    assert "`" not in rec3["summary"]
+    assert "diag_secret_pw_777" not in rec3["summary"]
+    assert len(rec3["summary"]) <= 400
+    # Ensure truncation did not cut a word in half
+    if rec3["summary"].endswith("..."):
+        trimmed = rec3["summary"][:-3]
+        last_word = trimmed.split()[-1]
+        assert last_word in {
+            "Repeated",
+            "storage",
+            "pressure",
+            "warning",
+            "across",
+            "backup",
+            "volumes",
+            "and",
+            "journal",
+            "files",
+            "supercalifragilisticexpialidocious.",
+        }
+    assert rec3["actions"] == [
+        "Free disk space and prune old backups",
+        "Run foundryctl doctor to verify",
+    ]
+    md3 = isolated_xdg.last_diagnosis_md_file.read_text(encoding="utf-8")
+    assert stat.S_IMODE(os.stat(isolated_xdg.last_diagnosis_md_file).st_mode) == 0o600
+    assert "diag_secret_pw_777" not in md3
+
+
+def test_phase6a_review_fixes_watchdog_and_agent(
+    isolated_xdg: FoundryPaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from foundryctl.agent import _extract_agy_envelope, _truncate_clean
+
+    # Fix 1a: diagnose() retries cleanly without --json-schema when agy rejects the flag
+    cfg = AppConfig()
+    monkeypatch.setattr("foundryctl.agent.shutil.which", lambda name: "/usr/bin/agy" if name == "agy" else None)
+    seen_cmds: list[list[str]] = []
+
+    def fake_agy_retry(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        if "--json-schema" in cmd:
+            return _fake_completed(
+                returncode=2,
+                stderr="Error: flag provided but not defined: --json-schema",
+            )
+        return _fake_completed(
+            stdout=json.dumps(
+                {
+                    "conversation_id": "conv-retry-1",
+                    "result": json.dumps(
+                        {
+                            "status": "healthy",
+                            "headline": "Server nominal",
+                            "root_cause": "",
+                            "actions": [],
+                        }
+                    ),
+                }
+            )
+        )
+
+    monkeypatch.setattr("foundryctl.agent.subprocess.run", fake_agy_retry)
+    rec = diagnose(cfg, isolated_xdg, reason="retry check", context={})
+    assert len(seen_cmds) == 2
+    assert "--json-schema" in seen_cmds[0]
+    assert "--json-schema" not in seen_cmds[1]
+    assert rec["status"] == "healthy"
+    assert rec["headline"] == "Server nominal"
+
+    # Fix 1b: _extract_agy_envelope prefers non-empty structured_output over later empty text/result events
+    ndjson = "\n".join(
+        [
+            json.dumps(
+                {
+                    "conversation_id": "conv-ndjson",
+                    "structured_output": {
+                        "status": "degraded",
+                        "headline": "Tunnel unstable",
+                        "root_cause": "QUIC packet loss",
+                        "actions": ["Switch tunnel.protocol to http2"],
+                    },
+                }
+            ),
+            json.dumps({"type": "done", "result": "", "text": "   "}),
+        ]
+    )
+    cand, cid, _ = _extract_agy_envelope(ndjson)
+    assert cid == "conv-ndjson"
+    assert isinstance(cand, dict) and cand["headline"] == "Tunnel unstable"
+
+    # Fix 4: _truncate_clean never splits filenames/IPs/versions mid-token at the slice boundary
+    # Place '.' of v13.342 right at index 29 (max_chars=30 -> cleaned[29] == '.', cleaned[30] == '3')
+    ver_text = "Foundry core upgrade to v13.342 failed during startup check"
+    assert ver_text[27] == "."
+    trunc_ver = _truncate_clean(ver_text, 28)
+    assert trunc_ver != "Foundry core upgrade to v13."
+    assert not trunc_ver.endswith("v13.")
+    assert trunc_ver.endswith("...")
+
+    ip_text = "Origin bind failed at 127.0.0.1 because another process owns the port"
+    dot_idx = ip_text.index("127.") + 3
+    trunc_ip = _truncate_clean(ip_text, dot_idx + 1)
+    assert not trunc_ip.endswith("127.")
+
+    # Real sentence ending right at max_chars followed by whitespace IS preserved cleanly
+    sent_text = "Foundry server started ok. Extra trailing text that exceeds budget."
+    period_idx = sent_text.index(".")
+    assert _truncate_clean(sent_text, period_idx + 1) == "Foundry server started ok."
+
+    # Fix 2: in_startup_grace covers srv.state == "starting", while stopped/exited/error recover immediately
+    cfg.watchdog.startup_grace_seconds = 30
+    cfg.watchdog.backoff_base_seconds = 1
+    cfg.watchdog.max_restarts = 1
+    set_desired_state("running", isolated_xdg)
+
+    cur: dict[str, Any] = {
+        "srv": ServerStatus(state="starting", healthy=False, uptime_seconds=5),
+        "tun": TunnelStatus(enabled=True, mode="quick", state="degraded", error="HTTP 503"),
+    }
+    clock = {"wall": 1_700_000_000.0, "mono": 100.0}
+    restarts: list[str] = []
+
+    monkeypatch.setattr("foundryctl.watchdog.get_server_status", lambda c, probe_health=True: cur["srv"])
+    monkeypatch.setattr("foundryctl.watchdog.get_tunnel_status", lambda c, secrets=None: cur["tun"])
+    monkeypatch.setattr("foundryctl.status.get_server_status", lambda c, probe_health=True: cur["srv"])
+    monkeypatch.setattr("foundryctl.status.get_tunnel_status", lambda c, secrets=None: cur["tun"])
+    monkeypatch.setattr(
+        "foundryctl.watchdog.restart_stack",
+        lambda c, p, wait=True: (restarts.append("stack"), (cur["srv"], cur["tun"]))[1],
+    )
+    monkeypatch.setattr("foundryctl.watchdog.send_notification", lambda *a, **kw: True)
+
+    t_starting = watchdog_tick(
+        cfg,
+        isolated_xdg,
+        sleep_fn=lambda _s: None,
+        wall_clock_fn=lambda: clock["wall"],
+        mono_clock_fn=lambda: clock["mono"],
+    )
+    assert t_starting["action"] == "startup_grace"
+    assert restarts == []
+    assert load_watchdog_state(isolated_xdg).active_incident is None
+
+    # Exited server (even with uptime_seconds=0) recovers immediately, not suppressed by startup grace
+    clock["wall"] += 10.0
+    clock["mono"] += 10.0
+    cur["srv"] = ServerStatus(state="exited", healthy=False, uptime_seconds=0, error="exit 1")
+    t_exited = watchdog_tick(
+        cfg,
+        isolated_xdg,
+        sleep_fn=lambda _s: None,
+        wall_clock_fn=lambda: clock["wall"],
+        mono_clock_fn=lambda: clock["mono"],
+    )
+    assert t_exited["action"] == "restarted"
+    assert restarts == ["stack"]
+    assert load_watchdog_state(isolated_xdg).restart_count == 1
+
+    # Fix 3: tun.state == "starting" (past startup grace) must NOT reset restart_count or increment healthy_streak
+    clock["wall"] += 40.0
+    clock["mono"] += 40.0
+    cur["srv"] = ServerStatus(state="running", healthy=True, uptime_seconds=60)
+    cur["tun"] = TunnelStatus(enabled=True, mode="quick", state="starting")
+    t_tun_starting = watchdog_tick(
+        cfg,
+        isolated_xdg,
+        sleep_fn=lambda _s: None,
+        wall_clock_fn=lambda: clock["wall"],
+        mono_clock_fn=lambda: clock["mono"],
+    )
+    assert t_tun_starting["action"] == "starting"
+    st_mid = load_watchdog_state(isolated_xdg)
+    assert st_mid.restart_count == 1
+    assert st_mid.healthy_streak == 0
+    assert st_mid.active_incident is not None
+
+    # Fix 5: repeated exhausted ticks keep last_incident_at stable (do not defeat state.json write-skipping)
+    clock["wall"] += 15.0
+    clock["mono"] += 15.0
+    cur["srv"] = ServerStatus(state="error", healthy=False, uptime_seconds=60, error="crash loop")
+    t_exh1 = watchdog_tick(
+        cfg,
+        isolated_xdg,
+        sleep_fn=lambda _s: None,
+        wall_clock_fn=lambda: clock["wall"],
+        mono_clock_fn=lambda: clock["mono"],
+    )
+    assert t_exh1["action"] == "exhausted"
+    first_exh_ts = load_watchdog_state(isolated_xdg).last_incident_at
+    assert first_exh_ts is not None
+
+    clock["wall"] += 15.0
+    clock["mono"] += 15.0
+    t_exh2 = watchdog_tick(
+        cfg,
+        isolated_xdg,
+        sleep_fn=lambda _s: None,
+        wall_clock_fn=lambda: clock["wall"],
+        mono_clock_fn=lambda: clock["mono"],
+    )
+    assert t_exh2["action"] == "exhausted"
+    assert load_watchdog_state(isolated_xdg).last_incident_at == first_exh_ts

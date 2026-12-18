@@ -35,6 +35,7 @@ from foundryctl.podman import (
     get_tunnel_status,
     restart_stack,
     restart_tunnel,
+    stop_stack,
 )
 from foundryctl.secrets import load_secrets, redact
 
@@ -43,6 +44,94 @@ WATCHDOG_CMDLINE_HINTS = ("foundryctl",)
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]+")
 WATCHDOG_LOG_MAX_BYTES = 1_048_576  # 1 MiB
 WAKE_JUMP_THRESHOLD_SECONDS = 15.0
+DEFAULT_POWER_SYSFS_ROOT = Path("/sys/class/power_supply")
+
+
+def read_power_status(sysfs_root: Path = Path("/sys/class/power_supply")) -> dict[str, Any]:
+    """Read Linux sysfs battery and AC power supply status; gracefully returns None/False on desktops."""
+    effective_root = (
+        DEFAULT_POWER_SYSFS_ROOT if sysfs_root == Path("/sys/class/power_supply") else sysfs_root
+    )
+    result: dict[str, Any] = {
+        "on_ac": None,
+        "battery_percent": None,
+        "battery_status": None,
+        "discharging": False,
+    }
+    try:
+        if not effective_root.exists() or not effective_root.is_dir():
+            return result
+        entries = sorted(effective_root.iterdir(), key=lambda entry: entry.name)
+    except OSError:
+        return result
+
+    ac_readings: list[bool] = []
+    bat_capacities: list[int] = []
+    bat_statuses: list[str] = []
+
+    for entry in entries:
+        upper = entry.name.upper()
+        supply_type = ""
+        try:
+            type_file = entry / "type"
+            if type_file.is_file():
+                supply_type = type_file.read_text(encoding="utf-8", errors="replace").strip().lower()
+        except (OSError, ValueError):
+            pass
+
+        is_bat = upper.startswith("BAT") or supply_type == "battery"
+        is_ac = (upper.startswith(("ADP", "AC")) or supply_type == "mains") and not is_bat
+
+        if is_ac:
+            try:
+                online_file = entry / "online"
+                if online_file.is_file():
+                    raw_online = online_file.read_text(encoding="utf-8", errors="replace").strip()
+                    if raw_online in {"0", "1"}:
+                        ac_readings.append(raw_online == "1")
+            except (OSError, ValueError):
+                pass
+        elif is_bat:
+            # Skip peripheral batteries (e.g., Surface Pen, Bluetooth mouse/keyboard)
+            try:
+                scope_file = entry / "scope"
+                if scope_file.is_file():
+                    scope_val = scope_file.read_text(encoding="utf-8", errors="replace").strip().lower()
+                    if scope_val == "device":
+                        continue
+            except (OSError, ValueError):
+                pass
+            try:
+                cap_file = entry / "capacity"
+                if cap_file.is_file():
+                    cap_val = int(cap_file.read_text(encoding="utf-8", errors="replace").strip())
+                    bat_capacities.append(max(0, min(100, cap_val)))
+            except (OSError, ValueError):
+                pass
+            try:
+                status_file = entry / "status"
+                if status_file.is_file():
+                    st_val = status_file.read_text(encoding="utf-8", errors="replace").strip()
+                    if st_val:
+                        bat_statuses.append(st_val)
+            except (OSError, ValueError):
+                pass
+
+    if ac_readings:
+        result["on_ac"] = any(ac_readings)
+    if bat_capacities:
+        result["battery_percent"] = round(sum(bat_capacities) / len(bat_capacities))
+    if bat_statuses:
+        discharging_statuses = [s for s in bat_statuses if s.lower() == "discharging"]
+        result["battery_status"] = discharging_statuses[0] if discharging_statuses else bat_statuses[0]
+        result["discharging"] = bool(discharging_statuses)
+    elif result["on_ac"] is False and result["battery_percent"] is not None:
+        result["discharging"] = True
+
+    if result["on_ac"] is True:
+        result["discharging"] = False
+
+    return result
 
 
 def sanitize_notification_text(text: str) -> str:
@@ -96,9 +185,14 @@ def set_desired_state(desired: str, paths: FoundryPaths | None = None) -> Watchd
 
     def _mutate(state: WatchdogState) -> None:
         state.desired_state = "running" if desired == "running" else "stopped"
+        state.idle_since = None
         if state.desired_state == "running":
             state.restart_count = 0
+            state.healthy_streak = 0
             state.metadata["escalated"] = False
+        else:
+            state.active_incident = None
+            state.healthy_streak = 0
 
     return _update_watchdog_state(p, _mutate)
 
@@ -174,7 +268,10 @@ def get_watchdog_status(cfg: AppConfig, paths: FoundryPaths | None = None) -> Wa
             restart_count=wstate.restart_count,
             last_check_at=wstate.last_check_at,
             escalation_enabled=escalation,
+            active_incident=wstate.active_incident,
             last_incident=wstate.last_incident,
+            last_incident_at=wstate.last_incident_at,
+            last_incident_resolved_at=wstate.last_incident_resolved_at,
         )
 
     if wstate.managed_by in {"systemd-user", "systemd"}:
@@ -187,7 +284,10 @@ def get_watchdog_status(cfg: AppConfig, paths: FoundryPaths | None = None) -> Wa
                 restart_count=wstate.restart_count,
                 last_check_at=wstate.last_check_at,
                 escalation_enabled=escalation,
+                active_incident=wstate.active_incident,
                 last_incident=wstate.last_incident,
+                last_incident_at=wstate.last_incident_at,
+                last_incident_resolved_at=wstate.last_incident_resolved_at,
             )
 
     return WatchdogStatus(
@@ -197,7 +297,10 @@ def get_watchdog_status(cfg: AppConfig, paths: FoundryPaths | None = None) -> Wa
         restart_count=wstate.restart_count,
         last_check_at=wstate.last_check_at,
         escalation_enabled=escalation,
+        active_incident=wstate.active_incident,
         last_incident=wstate.last_incident,
+        last_incident_at=wstate.last_incident_at,
+        last_incident_resolved_at=wstate.last_incident_resolved_at,
     )
 
 
@@ -325,6 +428,7 @@ def watchdog_tick(
     stop_check: Callable[[], bool] | None = None,
     wall_clock_fn: Callable[[], float] = time.time,
     mono_clock_fn: Callable[[], float] = time.monotonic,
+    power_sysfs_root: Path | None = None,
 ) -> dict[str, Any]:
     """Execute one deterministic, lock-safe watchdog health check + recovery/escalation tick."""
     from foundryctl.status import refresh_status, run_doctor
@@ -400,168 +504,319 @@ def watchdog_tick(
     incident: str | None = None
 
     if wstate.desired_state == "running":
+        # Low-battery protection: cleanly stop (and never restart) on a dying battery
+        if cfg.watchdog.low_battery_percent > 0:
+            power = read_power_status(power_sysfs_root) if power_sysfs_root is not None else read_power_status()
+            batt_pct = power.get("battery_percent")
+            if power.get("discharging") and batt_pct is not None and batt_pct <= cfg.watchdog.low_battery_percent:
+                low_batt_msg = f"Low battery ({batt_pct}%) — stopping FoundryVTT cleanly"
+                _append_log(p, low_batt_msg)
+                send_notification("FoundryVTT Low Battery", low_batt_msg, urgency="critical")
+
+                def _mark_low_battery_stop(st: WatchdogState) -> None:
+                    st.desired_state = "stopped"
+                    st.active_incident = None
+                    st.idle_since = None
+                    st.healthy_streak = 0
+                    st.last_check_at = now
+
+                wstate = _update_watchdog_state(p, _mark_low_battery_stop)
+                try:
+                    stop_stack(cfg, p)
+                except FoundryError as exc:
+                    _append_log(p, f"Low-battery stop warning: {exc}")
+                status_payload = refresh_status(cfg, p, probe_health=False)
+                return {
+                    "action": "low_battery_stop",
+                    "incident": None,
+                    "restart_count": wstate.restart_count,
+                    "overall": status_payload.overall,
+                }
+
+        fully_healthy = bool(srv.healthy and ((not tun.enabled) or tun.state == "connected"))
         server_ok = srv.state in {"running", "starting"} and (srv.healthy or srv.state == "starting")
         tunnel_ok = (not tun.enabled) or (tun.state in {"connected", "starting"})
+        in_startup_grace = (
+            cfg.watchdog.startup_grace_seconds > 0
+            and srv.state in {"running", "starting"}
+            and srv.uptime_seconds is not None
+            and 0 <= srv.uptime_seconds < cfg.watchdog.startup_grace_seconds
+            and ((not srv.healthy) or (tun.enabled and tun.state in {"starting", "degraded"}))
+        )
 
-        if server_ok and tunnel_ok:
+        if fully_healthy:
             if wstate.restart_count > 0 or wstate.metadata.get("escalated"):
                 _append_log(p, "Stack recovered; resetting restart counter.")
 
+            resolved_now = False
+
             def _reset_healthy(st: WatchdogState) -> None:
+                nonlocal resolved_now
                 st.restart_count = 0
                 st.metadata["escalated"] = False
                 st.wake_grace_until = None
                 st.metadata.pop("wake_grace_until_mono", None)
+                st.healthy_streak += 1
+                if st.healthy_streak >= 2 and st.active_incident is not None:
+                    st.active_incident = None
+                    st.last_incident_resolved_at = now
+                    resolved_now = True
                 if tun.enabled and tun.state == "connected" and tun.public_url:
                     st.metadata["last_public_url"] = tun.public_url
+                if cfg.watchdog.idle_stop_minutes > 0 and srv.active_users == 0:
+                    if st.idle_since is None or _iso_to_epoch(st.idle_since) is None:
+                        st.idle_since = now
+                else:
+                    st.idle_since = None
                 st.last_check_at = now
 
             wstate = _update_watchdog_state(p, _reset_healthy)
-            action = "healthy"
-        elif in_wake_grace:
-            action = "wake_grace"
-        else:
-            reasons: list[str] = []
-            if not server_ok:
-                reasons.append(f"server={srv.state}" + (f" ({srv.error})" if srv.error else ""))
-            if not tunnel_ok:
-                reasons.append(f"tunnel={tun.state}" + (f" ({tun.error})" if tun.error else ""))
-            incident = redact("Unexpected failure: " + ", ".join(reasons), secrets)
-            tunnel_only = bool(srv.healthy and not tunnel_ok)
-            previous_public_url = tun.public_url or (
-                wstate.metadata.get("last_public_url")
-                if isinstance(wstate.metadata.get("last_public_url"), str)
-                else None
-            )
+            if resolved_now:
+                _append_log(p, "Active incident resolved after 2 consecutive healthy checks.")
 
-            if wstate.restart_count < cfg.watchdog.max_restarts:
-                backoff = min(120, cfg.watchdog.backoff_base_seconds * (2**wstate.restart_count))
-                attempt_num = wstate.restart_count + 1
-                target_label = "tunnel restart" if tunnel_only else "restart"
-                _append_log(
-                    p,
-                    f"{incident} — {target_label} attempt {attempt_num}/{cfg.watchdog.max_restarts} "
-                    f"after {backoff}s backoff.",
-                )
-                proceed = _sleep_interruptible_backoff(
-                    backoff,
-                    p,
-                    sleep_fn=sleep_fn,
-                    stop_check=stop_check,
-                )
-                # Re-check desired_state atomically under lock right before restarting
-                should_restart = False
-
-                def _prepare_restart(st: WatchdogState) -> None:
-                    nonlocal should_restart
-                    if st.desired_state != "running":
-                        should_restart = False
-                        return
-                    if st.restart_count >= cfg.watchdog.max_restarts:
-                        should_restart = False
-                        return
-                    st.restart_count += 1
-                    st.last_restart_at = now
-                    st.last_incident = incident
-                    st.last_check_at = now
-                    should_restart = True
-
-                if proceed:
-                    wstate = _update_watchdog_state(p, _prepare_restart)
+            if cfg.watchdog.idle_stop_minutes > 0 and srv.active_users == 0 and wstate.idle_since:
+                idle_start_epoch = _iso_to_epoch(wstate.idle_since)
+                if idle_start_epoch is None:
+                    wstate = _update_watchdog_state(p, lambda st: setattr(st, "idle_since", now))
+                    idle_elapsed = 0.0
                 else:
-                    wstate = load_watchdog_state(p)
-
-                if not proceed or not should_restart:
-                    _append_log(p, "Aborted watchdog restart because desired_state changed or stop requested.")
-                    action = "aborted"
-                else:
-                    try:
-                        if tunnel_only:
-                            new_tun = restart_tunnel(cfg, p, secrets, wait=True)
-                            action = "restarted_tunnel"
-                        else:
-                            _, new_tun = restart_stack(cfg, p, wait=True)
-                            action = "restarted"
-
-                        if cfg.tunnel.mode == "quick" and new_tun.state == "connected" and new_tun.public_url:
-                            new_url = new_tun.public_url
-                            _update_watchdog_state(
-                                p,
-                                lambda st: st.metadata.__setitem__("last_public_url", new_url),
-                            )
-                            if new_url != previous_public_url and (tunnel_only or previous_public_url is not None):
-                                _append_log(p, f"Quick Tunnel recovered with new invite URL: {new_url}")
-                                safe_body = redact(
-                                    f"Tunnel reconnected. New Quick Tunnel URL: {new_url}",
-                                    secrets,
-                                )
-                                send_notification(
-                                    redact("FoundryVTT New Invite URL", secrets),
-                                    safe_body,
-                                    urgency="normal",
-                                )
-                    except FoundryError as exc:
-                        err_msg = redact(f"{incident}; restart failed: {exc}", secrets)
-                        _update_watchdog_state(p, lambda st: setattr(st, "last_incident", err_msg))
-                        _append_log(p, f"Restart failed: {exc}")
-                        action = "restart_failed"
-            else:
-                exhausted_msg = redact(f"{incident} (max restarts {cfg.watchdog.max_restarts} exhausted)", secrets)
-                should_escalate_now = False
-
-                def _mark_exhausted(st: WatchdogState) -> None:
-                    nonlocal should_escalate_now
-                    if st.desired_state != "running":
-                        should_escalate_now = False
-                        return
-                    st.last_incident = exhausted_msg
-                    st.last_check_at = now
-                    if not st.metadata.get("escalated"):
-                        st.metadata["escalated"] = True
-                        should_escalate_now = True
-
-                wstate = _update_watchdog_state(p, _mark_exhausted)
-                if should_escalate_now:
-                    _append_log(p, exhausted_msg)
-                    send_notification(
-                        "FoundryVTT Watchdog Alert",
-                        exhausted_msg,
-                        urgency="critical",
-                        open_agent=True,
+                    idle_elapsed = cur_wall - idle_start_epoch
+                if idle_elapsed >= cfg.watchdog.idle_stop_minutes * 60:
+                    idle_msg = (
+                        f"FoundryVTT idle with 0 active players for {cfg.watchdog.idle_stop_minutes}m — "
+                        "stopping cleanly"
                     )
-                    astate = load_agent_state(p)
-                    escalation_on = bool(astate.escalation_enabled or cfg.agent.escalation_enabled)
-                    if escalation_on and load_watchdog_state(p).desired_state == "running":
-                        action = "escalated"
-                        try:
-                            doctor = run_doctor(cfg, p).model_dump()
-                            diag_ctx = {
-                                "incident": exhausted_msg,
-                                "server": srv.model_dump(),
-                                "tunnel": tun.model_dump(),
-                                "doctor": doctor,
-                                "server_logs": get_container_logs(cfg.server.container_name, tail=60, secrets=secrets),
-                                "tunnel_logs": (
-                                    get_container_logs(cfg.server.tunnel_container_name, tail=40, secrets=secrets)
-                                    if cfg.tunnel.mode != "none"
-                                    else ""
-                                ),
-                            }
-                            diag = agent_diagnose(cfg, p, reason=exhausted_msg, context=diag_ctx)
-                            summary = redact(str(diag.get("summary") or "Diagnosis saved."), secrets)
-                            _append_log(p, f"Agent diagnosis completed: {summary[:200]}")
-                            send_notification(
-                                "FoundryVTT Gemini Diagnosis",
-                                summary[:240],
-                                urgency="normal",
-                                open_agent=True,
-                            )
-                        except AgentError as exc:
-                            _append_log(p, f"Agent escalation failed: {exc}")
+                    _append_log(p, idle_msg)
+                    send_notification("FoundryVTT Idle Auto-Stop", idle_msg, urgency="normal")
+
+                    def _mark_idle_stop(st: WatchdogState) -> None:
+                        st.desired_state = "stopped"
+                        st.active_incident = None
+                        st.idle_since = None
+                        st.healthy_streak = 0
+                        st.last_check_at = now
+
+                    wstate = _update_watchdog_state(p, _mark_idle_stop)
+                    try:
+                        stop_stack(cfg, p)
+                    except FoundryError as exc:
+                        _append_log(p, f"Idle auto-stop stack stop warning: {exc}")
+                    if cfg.watchdog.idle_stop_backup:
+                        if cfg.backup.backend == "restic":
+                            from foundryctl.restic_backend import restic_backup, restic_prune
+
+                            try:
+                                restic_backup(
+                                    cfg,
+                                    p,
+                                    secrets,
+                                    label="idle-autostop",
+                                    world_only=True,
+                                    quiesce=False,
+                                )
+                                restic_prune(cfg, p, secrets)
+                            except Exception as exc:
+                                _append_log(p, f"Warning: idle auto-stop restic backup failed: {exc}")
+                        else:
+                            from foundryctl.backups import create_backup
+
+                            try:
+                                create_backup(
+                                    cfg,
+                                    p,
+                                    label="idle-autostop",
+                                    world_only=True,
+                                    quiesce=False,
+                                    prune=True,
+                                )
+                            except Exception as exc:
+                                _append_log(p, f"Warning: idle auto-stop backup failed: {exc}")
+                    status_payload = refresh_status(cfg, p, probe_health=False)
+                    return {
+                        "action": "idle_auto_stop",
+                        "incident": None,
+                        "restart_count": wstate.restart_count,
+                        "overall": status_payload.overall,
+                    }
+
+            action = "healthy"
+        else:
+            if wstate.idle_since is not None:
+                wstate = _update_watchdog_state(p, lambda st: setattr(st, "idle_since", None))
+            if in_wake_grace:
+                action = "wake_grace"
+            elif in_startup_grace:
+                action = "startup_grace"
+            elif server_ok and tunnel_ok:
+                action = "starting"
+            else:
+                reasons: list[str] = []
+                if not server_ok:
+                    reasons.append(f"server={srv.state}" + (f" ({srv.error})" if srv.error else ""))
+                if not tunnel_ok:
+                    reasons.append(f"tunnel={tun.state}" + (f" ({tun.error})" if tun.error else ""))
+                incident = redact("Unexpected failure: " + ", ".join(reasons), secrets)
+                tunnel_only = bool(srv.healthy and not tunnel_ok)
+                previous_public_url = tun.public_url or (
+                    wstate.metadata.get("last_public_url")
+                    if isinstance(wstate.metadata.get("last_public_url"), str)
+                    else None
+                )
+
+                if wstate.restart_count < cfg.watchdog.max_restarts:
+                    backoff = min(120, cfg.watchdog.backoff_base_seconds * (2**wstate.restart_count))
+                    attempt_num = wstate.restart_count + 1
+                    target_label = "tunnel restart" if tunnel_only else "restart"
+                    _append_log(
+                        p,
+                        f"{incident} — {target_label} attempt {attempt_num}/{cfg.watchdog.max_restarts} "
+                        f"after {backoff}s backoff.",
+                    )
+                    proceed = _sleep_interruptible_backoff(
+                        backoff,
+                        p,
+                        sleep_fn=sleep_fn,
+                        stop_check=stop_check,
+                    )
+                    # Re-check desired_state atomically under lock right before restarting
+                    should_restart = False
+
+                    def _prepare_restart(st: WatchdogState) -> None:
+                        nonlocal should_restart
+                        if st.desired_state != "running":
+                            should_restart = False
+                            return
+                        if st.restart_count >= cfg.watchdog.max_restarts:
+                            should_restart = False
+                            return
+                        st.restart_count += 1
+                        st.last_restart_at = now
+                        st.active_incident = incident
+                        st.last_incident = incident
+                        st.last_incident_at = now
+                        st.last_incident_resolved_at = None
+                        st.healthy_streak = 0
+                        st.last_check_at = now
+                        should_restart = True
+
+                    if proceed:
+                        wstate = _update_watchdog_state(p, _prepare_restart)
                     else:
-                        action = "exhausted"
+                        wstate = load_watchdog_state(p)
+
+                    if not proceed or not should_restart:
+                        _append_log(p, "Aborted watchdog restart because desired_state changed or stop requested.")
+                        action = "aborted"
+                    else:
+                        try:
+                            if tunnel_only:
+                                new_tun = restart_tunnel(cfg, p, secrets, wait=True)
+                                action = "restarted_tunnel"
+                            else:
+                                _, new_tun = restart_stack(cfg, p, wait=True)
+                                action = "restarted"
+
+                            if cfg.tunnel.mode == "quick" and new_tun.state == "connected" and new_tun.public_url:
+                                new_url = new_tun.public_url
+                                _update_watchdog_state(
+                                    p,
+                                    lambda st: st.metadata.__setitem__("last_public_url", new_url),
+                                )
+                                if new_url != previous_public_url and (tunnel_only or previous_public_url is not None):
+                                    _append_log(p, f"Quick Tunnel recovered with new invite URL: {new_url}")
+                                    safe_body = redact(
+                                        f"Tunnel reconnected. New Quick Tunnel URL: {new_url}",
+                                        secrets,
+                                    )
+                                    send_notification(
+                                        redact("FoundryVTT New Invite URL", secrets),
+                                        safe_body,
+                                        urgency="normal",
+                                    )
+                        except FoundryError as exc:
+                            err_msg = redact(f"{incident}; restart failed: {exc}", secrets)
+
+                            def _mark_restart_failed(st: WatchdogState) -> None:
+                                st.active_incident = err_msg
+                                st.last_incident = err_msg
+                                st.last_incident_at = now
+                                st.last_incident_resolved_at = None
+                                st.healthy_streak = 0
+
+                            _update_watchdog_state(p, _mark_restart_failed)
+                            _append_log(p, f"Restart failed: {exc}")
+                            action = "restart_failed"
                 else:
-                    action = "exhausted" if wstate.desired_state == "running" else "aborted"
+                    exhausted_msg = redact(f"{incident} (max restarts {cfg.watchdog.max_restarts} exhausted)", secrets)
+                    should_escalate_now = False
+
+                    def _mark_exhausted(st: WatchdogState) -> None:
+                        nonlocal should_escalate_now
+                        if st.desired_state != "running":
+                            should_escalate_now = False
+                            return
+                        if st.active_incident != exhausted_msg or st.last_incident_at is None:
+                            st.last_incident_at = now
+                        st.active_incident = exhausted_msg
+                        st.last_incident = exhausted_msg
+                        st.last_incident_resolved_at = None
+                        st.healthy_streak = 0
+                        st.last_check_at = now
+                        if not st.metadata.get("escalated"):
+                            st.metadata["escalated"] = True
+                            should_escalate_now = True
+
+                    wstate = _update_watchdog_state(p, _mark_exhausted)
+                    if should_escalate_now:
+                        _append_log(p, exhausted_msg)
+                        send_notification(
+                            "FoundryVTT Watchdog Alert",
+                            exhausted_msg,
+                            urgency="critical",
+                            open_agent=True,
+                        )
+                        astate = load_agent_state(p)
+                        escalation_on = bool(astate.escalation_enabled or cfg.agent.escalation_enabled)
+                        if escalation_on and load_watchdog_state(p).desired_state == "running":
+                            action = "escalated"
+                            try:
+                                doctor = run_doctor(cfg, p).model_dump()
+                                diag_ctx = {
+                                    "incident": exhausted_msg,
+                                    "server": srv.model_dump(),
+                                    "tunnel": tun.model_dump(),
+                                    "doctor": doctor,
+                                    "server_logs": get_container_logs(cfg.server.container_name, tail=60, secrets=secrets),
+                                    "tunnel_logs": (
+                                        get_container_logs(cfg.server.tunnel_container_name, tail=40, secrets=secrets)
+                                        if cfg.tunnel.mode != "none"
+                                        else ""
+                                    ),
+                                }
+                                diag = agent_diagnose(cfg, p, reason=exhausted_msg, context=diag_ctx)
+                                summary = redact(str(diag.get("summary") or "Diagnosis saved."), secrets)
+                                _append_log(p, f"Agent diagnosis completed: {summary[:200]}")
+                                send_notification(
+                                    "FoundryVTT Gemini Diagnosis",
+                                    summary[:240],
+                                    urgency="normal",
+                                    open_agent=True,
+                                )
+                            except AgentError as exc:
+                                _append_log(p, f"Agent escalation failed: {exc}")
+                        else:
+                            action = "exhausted"
+                    else:
+                        action = "exhausted" if wstate.desired_state == "running" else "aborted"
+    else:
+        if wstate.active_incident is not None or wstate.healthy_streak != 0 or wstate.idle_since is not None:
+            def _clear_stopped(st: WatchdogState) -> None:
+                if st.desired_state == "stopped":
+                    st.active_incident = None
+                    st.healthy_streak = 0
+                    st.idle_since = None
+
+            wstate = _update_watchdog_state(p, _clear_stopped)
 
     status_payload = refresh_status(cfg, p, probe_health=True)
     return {

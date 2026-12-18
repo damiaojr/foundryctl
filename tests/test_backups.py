@@ -424,3 +424,153 @@ def test_backup_review_fixes_empty_archive_full_swap_rollback_preserve_compressi
         create_backup(cfg, isolated_xdg, label="quiesce-fail", quiesce=True, prune=False)
     assert observed_desired_during_stop == ["stopped"]
     assert load_watchdog_state(isolated_xdg).desired_state == "running"
+
+
+def test_backup_world_only_create_preflight_and_selective_atomic_restore(
+    isolated_xdg: FoundryPaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_foundry_data(isolated_xdg, world_title="Original Barovia")
+
+    # Seed heavy static directories that --world-only MUST skip and preserve across restore
+    mod_dir = isolated_xdg.data_dir / "Data" / "modules" / "dice-so-nice"
+    mod_dir.mkdir(parents=True, exist_ok=True)
+    (mod_dir / "module.json").write_text(json.dumps({"id": "dice-so-nice"}), encoding="utf-8")
+
+    sys_dir = isolated_xdg.data_dir / "Data" / "systems" / "dnd5e"
+    sys_dir.mkdir(parents=True, exist_ok=True)
+    (sys_dir / "system.json").write_text(json.dumps({"id": "dnd5e"}), encoding="utf-8")
+
+    ddb_dir = isolated_xdg.data_dir / "Data" / "ddb-images"
+    ddb_dir.mkdir(parents=True, exist_ok=True)
+    (ddb_dir / "dragon.bin").write_bytes(b"X" * (2 * 1024 * 1024))  # 2 MiB heavy asset
+
+    assets_dir = isolated_xdg.data_dir / "Data" / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    (assets_dir / "map.webp").write_bytes(b"map-bytes")
+
+    logs_dir = isolated_xdg.data_dir / "Logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    (logs_dir / "foundry.log").write_text("log-line\n", encoding="utf-8")
+
+    cfg = AppConfig()
+    monkeypatch.setattr("foundryctl.backups.get_server_status", lambda c, probe_health=False: ServerStatus(state="stopped"))
+    monkeypatch.setattr("foundryctl.backups.get_image_digests", lambda c: {})
+
+    # 1. Free-space preflight sizes ONLY Config + Data/worlds when world_only=True:
+    # Give enough space for world-only (~1 KiB + 128 MiB margin), NOT enough for full (2 MiB + 128 MiB)
+    tight_free = 128 * 1024 * 1024 + 512 * 1024
+    monkeypatch.setattr(
+        "foundryctl.backups.shutil.disk_usage",
+        lambda _path: type("Usage", (), {"total": tight_free * 2, "used": tight_free, "free": tight_free})(),
+    )
+    with pytest.raises(BackupError, match="Insufficient free disk space"):
+        create_backup(cfg, isolated_xdg, label="full-too-big", prune=False, world_only=False)
+
+    meta, _ = create_backup(cfg, isolated_xdg, label="fast-world", prune=False, world_only=True)
+    assert meta.scope == "world-only"
+    assert meta.backend == "tar"
+
+    # Verify archive contains ONLY Config/ and Data/worlds/
+    with tarfile.open(isolated_xdg.backups_dir / meta.filename, "r:gz") as tar:
+        names = tar.getnames()
+        assert any(n == "Config/options.json" for n in names)
+        assert any(n == "Data/worlds/barovia/world.json" for n in names)
+        assert not any("modules" in n for n in names)
+        assert not any("systems" in n for n in names)
+        assert not any("ddb-images" in n for n in names)
+        assert not any("assets" in n for n in names)
+        assert not any("container_cache" in n for n in names)
+        assert not any("Logs" in n for n in names)
+
+    # 2. Mutate worlds & Config AND add new files in modules & ddb-images
+    world_json = isolated_xdg.data_dir / "Data" / "worlds" / "barovia" / "world.json"
+    world_json.write_text(json.dumps({"id": "barovia", "title": "Mutated Barovia"}), encoding="utf-8")
+    stale_world = isolated_xdg.data_dir / "Data" / "worlds" / "ephemeral-world"
+    stale_world.mkdir(parents=True, exist_ok=True)
+    (stale_world / "world.json").write_text("{}", encoding="utf-8")
+    options_json = isolated_xdg.data_dir / "Config" / "options.json"
+    options_json.write_text(json.dumps({"world": "ephemeral-world", "version": "99.0"}), encoding="utf-8")
+
+    (mod_dir / "added-after-backup.txt").write_text("keep-module-addition", encoding="utf-8")
+    (ddb_dir / "added-dragon.bin").write_bytes(b"keep-ddb-addition")
+
+    # Restore world-only backup: Config & Data/worlds swap atomically; static dirs survive untouched!
+    monkeypatch.undo()
+    res = restore_backup(meta.id, cfg, isolated_xdg, no_pre_backup=False)
+    assert res["restored_id"] == meta.id
+    assert res["scope"] == "world-only"
+    assert res["pre_restore_backup_id"] is not None
+
+    assert json.loads(world_json.read_text(encoding="utf-8"))["title"] == "Original Barovia"
+    assert json.loads(options_json.read_text(encoding="utf-8"))["world"] == "barovia"
+    assert not stale_world.exists()
+
+    # Static directories & excluded directories survived completely untouched!
+    assert (mod_dir / "module.json").exists()
+    assert (mod_dir / "added-after-backup.txt").read_text(encoding="utf-8") == "keep-module-addition"
+    assert (sys_dir / "system.json").exists()
+    assert (ddb_dir / "dragon.bin").stat().st_size == 2 * 1024 * 1024
+    assert (ddb_dir / "added-dragon.bin").read_bytes() == b"keep-ddb-addition"
+    assert (assets_dir / "map.webp").read_bytes() == b"map-bytes"
+    assert (isolated_xdg.data_dir / "container_cache" / "FoundryVTT-huge.zip").read_bytes() == b"excluded"
+    assert (logs_dir / "foundry.log").read_text(encoding="utf-8") == "log-line\n"
+
+    # 3. Selective world-only atomic rollback on mid-swap failure preserves both worlds/Config and static dirs
+    world_json.write_text(json.dumps({"id": "barovia", "title": "Pre-Fail World"}), encoding="utf-8")
+    real_replace = os.replace
+
+    def fail_worlds_swap(src: Any, dst: Any) -> None:
+        if str(dst).endswith("/Data/worlds") and ".restore-stage-" in str(src):
+            raise OSError("simulated worlds swap failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("foundryctl.backups.os.replace", fail_worlds_swap)
+    with pytest.raises(BackupError, match="Failed atomically swapping"):
+        restore_backup(meta.id, cfg, isolated_xdg, no_pre_backup=True)
+
+    assert json.loads(world_json.read_text(encoding="utf-8"))["title"] == "Pre-Fail World"
+    assert (isolated_xdg.data_dir / "Config" / "options.json").exists()
+    assert (mod_dir / "added-after-backup.txt").read_text(encoding="utf-8") == "keep-module-addition"
+    assert (ddb_dir / "added-dragon.bin").read_bytes() == b"keep-ddb-addition"
+    assert list(isolated_xdg.data_dir.parent.glob(".restore-stage-*")) == []
+    assert list(isolated_xdg.data_dir.parent.glob(".restore-rollback-*")) == []
+
+    # 4. Unverified restore of world-only archive (missing sidecar) infers scope="world-only" and preserves static dirs
+    monkeypatch.setattr("foundryctl.backups.os.replace", real_replace)
+    (isolated_xdg.backups_dir / f"{meta.id}.json").unlink()
+    world_json.write_text(json.dumps({"id": "barovia", "title": "Mutated Before Unverified"}), encoding="utf-8")
+    res_unver_wo = restore_backup(
+        f"{meta.id}.tar.gz",
+        cfg,
+        isolated_xdg,
+        no_pre_backup=True,
+        allow_unverified=True,
+    )
+    assert res_unver_wo["scope"] == "world-only"
+    assert res_unver_wo["verified"] is False
+    assert json.loads(world_json.read_text(encoding="utf-8"))["title"] == "Original Barovia"
+    assert (mod_dir / "added-after-backup.txt").read_text(encoding="utf-8") == "keep-module-addition"
+    assert (ddb_dir / "added-dragon.bin").read_bytes() == b"keep-ddb-addition"
+
+    # 5. Sidecar with empty sha256 fails without allow_unverified and succeeds cleanly with verified=False under allow_unverified
+    (isolated_xdg.backups_dir / f"{meta.id}.json").write_text(
+        json.dumps(
+            {
+                "id": meta.id,
+                "created_at": meta.created_at,
+                "filename": meta.filename,
+                "size_bytes": meta.size_bytes,
+                "sha256": "",
+                "scope": "world-only",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(BackupError, match="missing its .json SHA-256"):
+        restore_backup(meta.id, cfg, isolated_xdg, no_pre_backup=True, allow_unverified=False)
+
+    res_empty_sha = restore_backup(meta.id, cfg, isolated_xdg, no_pre_backup=True, allow_unverified=True)
+    assert res_empty_sha["verified"] is False
+    assert res_empty_sha["scope"] == "world-only"
+    assert (ddb_dir / "added-dragon.bin").read_bytes() == b"keep-ddb-addition"

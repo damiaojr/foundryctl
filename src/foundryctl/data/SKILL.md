@@ -13,7 +13,7 @@ You are assisting a Dungeon Master running **FoundryVTT** locally on Linux/Omarc
 2. **Use `--json` for structured reasoning**: Every `foundryctl` subcommand supports `--json` and returns deterministic JSON with clean exit codes (`0` = ok, non-zero = error JSON).
 3. **Protect secrets strictly**:
    - NEVER read, print, echo, or commit `~/.config/foundryctl/secrets.env`.
-   - Use `foundryctl secrets status --json` to check whether credentials/tokens are configured (it returns booleans only).
+   - Use `foundryctl secrets status --json` to check whether credentials/tokens (`FOUNDRY_*`, `CLOUDFLARE_TUNNEL_TOKEN`, `RESTIC_PASSWORD`) are configured (booleans only).
    - To guide the DM to configure secrets, tell them to run `foundryctl secrets set <KEY>` interactively (or via stdin/`--from-env`).
 4. **Backup before risky changes**: Before upgrades (`foundryctl upgrade`), restores (`foundryctl backup restore`), or major module/system changes, ensure a fresh backup exists (`foundryctl backup create --label pre-change --json`).
 5. **Respect Foundry v11+ LevelDB**: Never directly edit files inside `Data/worlds/<id>/data/settings/` (LevelDB). Use `foundryctl worlds`, `foundryctl modules`, and `foundryctl systems` commands, and direct the DM to Foundry's in-app **Manage Modules** UI when LevelDB applies.
@@ -24,13 +24,13 @@ You are assisting a Dungeon Master running **FoundryVTT** locally on Linux/Omarc
 ### Setup & Lifecycle
 - `foundryctl setup` — Interactive first-time setup wizard (init, credentials/admin key, tunnel mode, optional skill & `.desktop` launcher, doctor check).
 - `foundryctl init [--install-skill] [--install-desktop] --json` — Initialize XDG directories, default `config.toml`, and optional skill / `.desktop` entry.
-- `foundryctl status --json` — Probe Podman + HTTP `/api/status` + tunnel + watchdog + agent + backups and update `~/.local/state/foundryctl/state.json`.
+- `foundryctl status [--notify] --json` — Probe Podman + HTTP `/api/status` + tunnel + watchdog + agent + backups and update `~/.local/state/foundryctl/state.json`.
 - `foundryctl status --state-only --json` — Fast read of cached `state.json` without invoking Podman.
-- `foundryctl start [--no-wait] [--allow-unprotected] --json` — Start rootless Podman pod (`foundryctl-pod`), FoundryVTT server (`foundryctl-server`), and configured Cloudflare tunnel (`foundryctl-tunnel`), marking watchdog desired state as `running`.
-- `foundryctl stop [--yes] --json` — Stop/remove pod and mark watchdog desired state as `stopped`.
+- `foundryctl start [--no-wait] [--allow-unprotected] --json` — Start rootless Podman pod (`foundryctl-pod`), FoundryVTT server (`foundryctl-server`), and configured Cloudflare tunnel (`foundryctl-tunnel`), mounting Podman secrets at `0400` and marking watchdog desired state as `running`.
+- `foundryctl stop [--yes] --json` — Stop/remove pod, clean up Podman secrets & `systemd-inhibit`, and mark watchdog desired state as `stopped`.
 - `foundryctl restart [--no-wait] [--allow-unprotected] [--yes] --json` — Cleanly restart pod and containers.
 - `foundryctl health --json` — Direct HTTP probe against `http://127.0.0.1:<port>/api/status`.
-- `foundryctl doctor --json` — Run non-destructive checks for Podman, config, `0600` secrets, tunnel prerequisites, data dir, port, `agy`, and skill installation.
+- `foundryctl doctor --json` — Run non-destructive checks for Podman, config, `0600` secrets, tunnel prerequisites, data dir, disk space, backup staleness, port, `agy`, and skill installation.
 - `foundryctl url --json` / `foundryctl url --copy` — Show (or copy via `wl-copy`/`xclip`) the public Cloudflare URL or local URL.
 - `foundryctl logs --service server --tail 100 [--follow]` / `foundryctl logs --service tunnel --tail 100` — Inspect or stream redacted container logs.
 
@@ -42,6 +42,7 @@ You are assisting a Dungeon Master running **FoundryVTT** locally on Linux/Omarc
   4. Starts the Podman stack and watchdog (unless `--no-watchdog`) and waits for readiness.
   5. Copies the invite URL to the clipboard (unless `--no-copy`).
   6. Optionally launches Saga (`saga open <campaign-id>`) if `--saga` is given and `saga` is installed.
+- `foundryctl session check --json` — External pre-game smoke test verifying local `server_health`, `active_world`, external `public_url` HTTPS `/api/status` + WebSocket upgrade handshake, laptop `power`/battery safety, and disk/container memory `resources` (returns `ready_for_players`).
 - `foundryctl session end [--label <slug>] [--skip-backup] [--saga <campaign-id>] [--yes] --json`
   1. Guards against disconnecting active players (`active_users > 0` requires `--yes`).
   2. Stops the watchdog and FoundryVTT stack cleanly.
@@ -49,17 +50,25 @@ You are assisting a Dungeon Master running **FoundryVTT** locally on Linux/Omarc
 
 ### Configuration & Secrets
 - `foundryctl config show --json`
-- `foundryctl config get <section.key> --json` (e.g. `tunnel.mode`, `server.port`, `backup.retain`)
+- `foundryctl config get <section.key> --json`
 - `foundryctl config set <section.key> <value> --json`
 - `foundryctl config validate --json`
 - `foundryctl secrets status --json` — Reports `configured`, `auth_mode` (`credentials|release_url|local_cache|none`), and key presence booleans.
+- Notable watchdog & backup config keys:
+  - `watchdog.idle_stop_minutes` (default `0` = disabled; auto-stop after N idle minutes with `active_users == 0`)
+  - `watchdog.idle_stop_backup` (default `true`; take a backup before idle auto-stop)
+  - `watchdog.low_battery_percent` (default `15`, `0` = disabled; auto-stop when discharging at or below threshold)
+  - `watchdog.startup_grace_seconds` (default `30`) & `watchdog.wake_grace_seconds` (default `45`)
+  - `backup.backend` (`tar` | `restic`), `backup.restic_repository`, `backup.compression` (`gzip` | `zstd`), `backup.retain`, `backup.stale_warning_days` (default `7`)
 
 ### Backups & Restore
-- `foundryctl backup create --label pre-session [--quiesce] [--pin] [--compression gzip|zstd] --json` — Create timestamped archive + SHA-256 metadata and enforce retention pruning.
-- `foundryctl backup list --json`
-- `foundryctl backup restore <backup-id> --yes [--no-pre-backup] [--allow-unverified] --json` — Verifies SHA-256 + tar path-safety, stops server if running, creates an automatic `pre-restore` safety backup, and restores cleanly.
+- `foundryctl backup create --label pre-session [--world-only] [--quiesce] [--pin] [--compression gzip|zstd] [--backend tar|restic] --json` — Create a full or fast `--world-only` (`Config/` + `Data/worlds/`) snapshot and enforce retention pruning.
+- `foundryctl backup list [--backend tar|restic] --json`
+- `foundryctl backup verify <backup-id> [--backend tar|restic] --json` — Verify tar SHA-256 + archive path-safety + worlds/config presence, or run `restic check` + snapshot lookup.
+- `foundryctl backup restic-init [--repo <path-or-uri>] --json` — Initialize a deduplicated/offsite restic repository (requires `RESTIC_PASSWORD` secret) and persist `backup.restic_repository`.
+- `foundryctl backup restore <backup-id> --yes [--no-pre-backup] [--allow-unverified] [--backend tar|restic] --json` — Verifies integrity + safety, stops server if running, creates an automatic `pre-restore` safety backup, and restores cleanly.
 
-### Worlds, Modules & Systems
+### Worlds, Modules, Systems & Assets
 - `foundryctl worlds list --json`
 - `foundryctl worlds create <world-id> --title "Campaign Title" [--system dnd5e] [--description "..."] [--core-version 14] [--allow-missing-system] [--set-default] --json`
 - `foundryctl worlds set-default <world-id> --json`
@@ -72,25 +81,29 @@ You are assisting a Dungeon Master running **FoundryVTT** locally on Linux/Omarc
 - `foundryctl systems install <https-manifest-url> --json`
 - `foundryctl systems update [<system-id> | --all] [--check] [--no-backup] [--force] --json`
 - `foundryctl systems remove <system-id> --yes --json`
+- `foundryctl assets audit [--min-mb 2] [--top 20] [--upload-mbps 10] --json` — Scan `Data/` for oversized images, audio, and video assets, estimate remote player transfer times, and report optimization tips.
 
-### Maintenance, Watchdog & Operator
+### Maintenance, Tunnel, Watchdog & Operator
 - `foundryctl version --json`
 - `foundryctl upgrade --check --json` — Compare local vs remote container image digests without pulling.
 - `foundryctl upgrade [--no-backup] [--no-restart] [--yes] --json` — Stops running server cleanly, takes a cold `pre-upgrade` backup, pulls configured container images, and restarts if previously running.
 - `foundryctl upgrade --rollback <backup-id> --json` — Pins `server.image` / `tunnel.image` in `config.toml` to the exact digests recorded in `<backup-id>` and outputs restore instructions.
 - `foundryctl tunnel restart --json` — Restart only the Cloudflare Tunnel sidecar without disturbing FoundryVTT.
-- `foundryctl watchdog status --json` / `start --json` / `stop --json`
-- `foundryctl agent status --json` / `open [--notify-on-error] --json` / `diagnose --json`
+- `foundryctl tunnel setup-named [--hostname <fqdn> --token-stdin] --json` — Guided setup for a permanent Cloudflare Zero Trust Named Tunnel (stores `CLOUDFLARE_TUNNEL_TOKEN` in `0600` `secrets.env`, sets `tunnel.mode = "named"` and `tunnel.hostname`, and runs `doctor`).
+- `foundryctl watchdog status --json` / `start [--no-systemd] --json` / `stop --json` — Managed via `systemd --user` (`foundryctl-watchdog.service`) by default, with detached PID fallback.
+- `foundryctl agent status --json` / `open [--notify-on-error] --json` / `diagnose [--reason "..."] --json` — `agent diagnose` runs a bounded read-only Gemini check and returns structured JSON (`status`: `healthy|degraded|critical|unknown`, `headline`, `root_cause`, `actions`, plus `summary` and `report_path`).
 
 ## Playbooks
 
 ### 1. Pre-Session & Post-Session D&D 5e Playbook
 - **Before players arrive**:
   1. Run `foundryctl session start --world <world-id> --saga <campaign-id> --json` (or omit `--world`/`--saga` to use defaults).
-  2. Confirm `overall == "running"` and share the invite URL (`tunnel.public_url`) with players.
+  2. Run `foundryctl session check --json` to confirm `ready_for_players == true` (external HTTPS + WebSocket, active world, power, disk/memory) before sharing `invite_url`.
+  3. Optionally run `foundryctl assets audit --json` when preparing a new map-heavy session to spot oversized assets before players load in.
 - **After the session ends**:
   1. Verify players have logged out (`foundryctl status --json` -> `server.active_users == 0`).
   2. Run `foundryctl session end --saga <campaign-id> --json` to stop watchdog + stack and take a cold post-session snapshot.
+  3. Periodically verify backups with `foundryctl backup verify <backup-id> --json`.
 
 ### 2. Compatibility-Checked Package & Core Upgrade + Rollback Playbook
 1. **Dry-run packages first**:
@@ -113,14 +126,18 @@ You are assisting a Dungeon Master running **FoundryVTT** locally on Linux/Omarc
 Quick Tunnels (`trycloudflare.com`) rotate URLs on every restart. For a permanent invite URL (e.g. `https://vtt.example.com`):
 1. In **Cloudflare Zero Trust Dashboard** -> **Networks** -> **Tunnels**, create a Cloudflared tunnel and copy its **Tunnel Token**.
 2. Add a **Public Hostname** route on that tunnel pointing `vtt.example.com` -> `HTTP` -> `127.0.0.1:30000`.
-3. Configure `foundryctl`:
-   - `foundryctl config set tunnel.mode named`
-   - `foundryctl config set tunnel.hostname vtt.example.com`
-   - `foundryctl secrets set CLOUDFLARE_TUNNEL_TOKEN` (paste token interactively; never pass on CLI args)
+3. Run the guided command (interactive, or `--hostname <fqdn> --token-stdin` non-interactively; never pass tokens in CLI args):
+   - `foundryctl tunnel setup-named`
    - Ensure `FOUNDRY_ADMIN_KEY` is also set (`foundryctl secrets set FOUNDRY_ADMIN_KEY`).
-4. Verify and restart:
-   - `foundryctl doctor --json`
+4. Restart and verify external HTTPS + WebSocket reachability:
    - `foundryctl restart --json`
+   - `foundryctl session check --json`
+
+### 4. Deduplicated / Offsite Restic Backups
+1. Tell the DM to set `RESTIC_PASSWORD` interactively: `foundryctl secrets set RESTIC_PASSWORD`.
+2. Initialize the repository and persist its URI: `foundryctl backup restic-init --repo <path-or-uri> --json`.
+3. Switch default backend (or pass `--backend restic` per command): `foundryctl config set backup.backend restic --json`.
+4. Create and verify a snapshot: `foundryctl backup create --label offsite --json` and `foundryctl backup verify <snapshot-id> --json`.
 
 ## Standard Troubleshooting Playbook
 
@@ -128,9 +145,9 @@ Quick Tunnels (`trycloudflare.com`) rotate URLs on every restart. For a permanen
 2. If `overall` is `error` or `degraded`:
    - Check `foundryctl logs --service server --tail 100 --json`.
    - If tunnel is failing, check `foundryctl logs --service tunnel --tail 100 --json` or try `foundryctl tunnel restart --json`.
-   - For deeper analysis, run `foundryctl agent diagnose --json` (automatically includes worlds, systems, modules, and last 3 backups).
+   - For deeper analysis, run `foundryctl agent diagnose --json` and inspect structured `status`, `headline`, `root_cause`, and `actions` (automatically includes worlds, systems, modules, and last 3 backups).
 3. Common fixes:
    - **Missing credentials**: `credentials_configured: false` -> instruct DM to set `FOUNDRY_USERNAME` & `FOUNDRY_PASSWORD`, or `FOUNDRY_RELEASE_URL`, or drop `FoundryVTT-*.zip` into `~/.local/share/foundryctl/cache/`.
-   - **Named tunnel failure**: Verify `tunnel.hostname` is set via `foundryctl config get tunnel.hostname` and `CLOUDFLARE_TUNNEL_TOKEN` is set via `foundryctl secrets status --json`.
+   - **Named tunnel failure**: Verify `tunnel.hostname` via `foundryctl config get tunnel.hostname` and `CLOUDFLARE_TUNNEL_TOKEN` via `foundryctl secrets status --json`, or rerun `foundryctl tunnel setup-named`.
    - **Port conflict**: Run `foundryctl config set server.port <free-port>` then `foundryctl restart --yes --json`.
-   - **Corrupted world/module update**: List backups via `foundryctl backup list --json` and restore the last known good snapshot with `foundryctl backup restore <id> --yes --json`.
+   - **Corrupted world/module update**: List backups via `foundryctl backup list --json`, verify via `foundryctl backup verify <id> --json`, and restore with `foundryctl backup restore <id> --yes --json`.

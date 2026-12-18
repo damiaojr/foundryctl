@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import re
@@ -74,7 +75,7 @@ def _run_podman(
     args: list[str],
     *,
     check: bool = True,
-    timeout: int = 120,
+    timeout: int | float = 120,
     secrets: dict[str, str] | None = None,
     input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -421,6 +422,133 @@ def stream_container_logs(
                 proc.kill()
 
 
+_SIZE_UNIT_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]+)?\s*$")
+_BYTE_MULTIPLIERS: dict[str, float] = {
+    "": 1.0,
+    "b": 1.0,
+    "kib": 1024.0,
+    "mib": 1024.0**2,
+    "gib": 1024.0**3,
+    "tib": 1024.0**4,
+    "kb": 1000.0,
+    "mb": 1000.0**2,
+    "gb": 1000.0**3,
+    "tb": 1000.0**4,
+}
+
+
+def _parse_size_to_mb(raw: Any) -> float | None:
+    """Parse a Podman size string (e.g. '412MiB', '1.5GiB', '500MB', '1048576B') into MiB."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not math.isfinite(val) or val < 0:
+            return None
+        return round(val / (1024.0 * 1024.0), 2)
+    text = str(raw).strip()
+    if not text or text in {"--", "-", "N/A", "n/a"}:
+        return None
+    match = _SIZE_UNIT_RE.match(text)
+    if not match:
+        return None
+    num = float(match.group(1))
+    if not math.isfinite(num) or num < 0:
+        return None
+    unit = (match.group(2) or "b").lower()
+    mult = _BYTE_MULTIPLIERS.get(unit)
+    if mult is None:
+        return None
+    result = (num * mult) / (1024.0 * 1024.0)
+    return round(result, 2) if math.isfinite(result) else None
+
+
+def _parse_percent(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return round(val, 2) if math.isfinite(val) and val >= 0.0 else None
+    text = str(raw).strip()
+    if not text or text in {"--", "-", "N/A", "n/a"}:
+        return None
+    text = text.rstrip("%").strip()
+    try:
+        val = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return round(val, 2)
+
+
+def _get_ci_field(record: dict[str, Any], *candidates: str) -> Any:
+    lowered = {str(k).lower(): v for k, v in record.items()}
+    for key in candidates:
+        if key in record:
+            return record[key]
+        lk = key.lower()
+        if lk in lowered:
+            return lowered[lk]
+    return None
+
+
+def get_container_stats(container_name: str, timeout: float = 3.0) -> dict[str, float | None]:
+    """Fetch single-shot container memory and CPU telemetry via `podman stats --no-stream --format json`."""
+    empty: dict[str, float | None] = {
+        "memory_mb": None,
+        "memory_limit_mb": None,
+        "cpu_percent": None,
+    }
+    if not shutil.which("podman"):
+        return empty
+    try:
+        proc = _run_podman(
+            ["stats", "--no-stream", "--format", "json", "--", container_name],
+            check=False,
+            timeout=timeout,
+        )
+    except PodmanError:
+        return empty
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return empty
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return empty
+
+    record: dict[str, Any] | None = None
+    if isinstance(parsed, list):
+        if parsed and isinstance(parsed[0], dict):
+            record = parsed[0]
+    elif isinstance(parsed, dict):
+        record = parsed
+    if record is None:
+        return empty
+
+    mem_mb: float | None = None
+    mem_limit_mb: float | None = None
+    raw_mem = _get_ci_field(record, "mem_usage", "MemUsage", "mem")
+    if isinstance(raw_mem, str) and "/" in raw_mem:
+        used_part, limit_part = raw_mem.split("/", 1)
+        mem_mb = _parse_size_to_mb(used_part)
+        mem_limit_mb = _parse_size_to_mb(limit_part)
+    elif raw_mem is not None:
+        mem_mb = _parse_size_to_mb(raw_mem)
+        raw_limit = _get_ci_field(record, "mem_limit", "MemLimit")
+        if raw_limit is not None:
+            mem_limit_mb = _parse_size_to_mb(raw_limit)
+
+    raw_cpu = _get_ci_field(record, "cpu_percent", "CPU", "CPUPerc", "cpu")
+    cpu_pct = _parse_percent(raw_cpu)
+
+    return {
+        "memory_mb": mem_mb,
+        "memory_limit_mb": mem_limit_mb,
+        "cpu_percent": cpu_pct,
+    }
+
+
 def get_server_status(cfg: AppConfig, *, probe_health: bool = True) -> ServerStatus:
     """Inspect FoundryVTT container state and optionally probe HTTP health."""
     local_url = f"http://{cfg.server.host}:{cfg.server.port}"
@@ -446,6 +574,11 @@ def get_server_status(cfg: AppConfig, *, probe_health: bool = True) -> ServerSta
 
     if running:
         probe = probe_http_health(cfg.server.host, cfg.server.port) if probe_health else HealthProbeResult(healthy=False)
+        stats = (
+            get_container_stats(cfg.server.container_name)
+            if probe_health
+            else {"memory_mb": None, "memory_limit_mb": None, "cpu_percent": None}
+        )
         server_state = (
             "running"
             if probe.healthy
@@ -471,6 +604,9 @@ def get_server_status(cfg: AppConfig, *, probe_health: bool = True) -> ServerSta
             active_world=probe.world,
             active_users=active_users,
             foundry_version=probe.version,
+            memory_mb=stats["memory_mb"],
+            memory_limit_mb=stats["memory_limit_mb"],
+            cpu_percent=stats["cpu_percent"],
             error=effective_err,
         )
 

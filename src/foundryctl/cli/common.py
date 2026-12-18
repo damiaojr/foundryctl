@@ -262,6 +262,18 @@ def render_status_human(payload: StatusPayload) -> None:
         srv_details += f" | users={payload.server.active_users}"
     if payload.server.foundry_version:
         srv_details += f" | v{payload.server.foundry_version}"
+    if payload.server.memory_mb is not None:
+        if payload.server.memory_limit_mb and payload.server.memory_limit_mb > 0:
+            mem_ratio = payload.server.memory_mb / payload.server.memory_limit_mb
+            mem_label = f"{payload.server.memory_mb:.0f}/{payload.server.memory_limit_mb:.0f} MiB ({mem_ratio * 100:.0f}%)"
+            if mem_ratio >= 0.85:
+                srv_details += f" | [bold yellow]mem={mem_label} HIGH[/bold yellow]"
+            else:
+                srv_details += f" | mem={mem_label}"
+        else:
+            srv_details += f" | mem={payload.server.memory_mb:.0f} MiB"
+    if payload.server.cpu_percent is not None:
+        srv_details += f" | cpu={payload.server.cpu_percent:.1f}%"
     if payload.server.error:
         srv_details += f" | error={payload.server.error}"
     table.add_row("Server", payload.server.state, srv_details)
@@ -277,10 +289,14 @@ def render_status_human(payload: StatusPayload) -> None:
     wd_details = f"managed_by={payload.watchdog.managed_by} | restarts={payload.watchdog.restart_count}"
     if payload.watchdog.pid:
         wd_details += f" | pid={payload.watchdog.pid}"
+    if payload.watchdog.active_incident:
+        wd_details += f" | incident={payload.watchdog.active_incident}"
     table.add_row("Watchdog", wd_state, wd_details)
 
     ag_state = "active" if payload.agent.active else "inactive"
     ag_details = f"escalation={payload.agent.escalation_enabled}"
+    if payload.agent.last_diagnosis_status:
+        ag_details += f" | diag={payload.agent.last_diagnosis_status}"
     if payload.agent.last_diagnosis_at:
         ag_details += f" | last_diag={payload.agent.last_diagnosis_at}"
     table.add_row("Agent", ag_state, ag_details)
