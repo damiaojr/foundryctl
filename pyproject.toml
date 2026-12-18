@@ -27,6 +27,9 @@ foundryctl = "foundryctl.cli:main"
 dev = [
   "pytest>=8.0",
 ]
+docs = [
+  "mkdocs-material>=9.6",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/foundryctl"]

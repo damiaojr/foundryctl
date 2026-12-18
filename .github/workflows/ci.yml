@@ -22,10 +22,16 @@ jobs:
           python-version: "3.14"
 
       - name: Install dependencies
-        run: uv sync --dev
+        run: uv sync --frozen --dev --group docs
 
       - name: Run pytest
-        run: uv run pytest -v
+        run: uv run --no-sync pytest -v
+
+      - name: Verify CLI reference is up to date
+        run: uv run --no-sync python scripts/generate_cli_docs.py --check
+
+      - name: Build MkDocs site (strict)
+        run: uv run --no-sync mkdocs build --strict
 
       - name: Validate desktop entry
         run: |

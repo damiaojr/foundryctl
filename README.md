@@ -1,8 +1,15 @@
 # `foundryctl`
 
-Standalone, zero-sudo **FoundryVTT** server controller for **Linux** (desktop or headless server) powered by **rootless Podman**, **Cloudflare Tunnel**, a persistent **watchdog supervisor**, and an optional **Antigravity (`agy`) Gemini operator**.
+[![CI](https://github.com/damiaojr/foundryctl/actions/workflows/ci.yml/badge.svg)](https://github.com/damiaojr/foundryctl/actions/workflows/ci.yml)
+[![Docs](https://github.com/damiaojr/foundryctl/actions/workflows/docs.yml/badge.svg)](https://damiaojr.github.io/foundryctl/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b.svg)](LICENSE)
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-673ab7.svg)](https://www.python.org/downloads/)
 
-Works anywhere rootless Podman and Python 3.12+ are available; optional desktop, `systemd`, `restic`, and AI integrations degrade gracefully when absent. Every subcommand supports a universal `--json` contract with deterministic schemas and exit codes.
+Standalone, zero-sudo **FoundryVTT** server controller for **Linux** (desktop or headless server) powered by **rootless Podman**, **Cloudflare Tunnel**, a persistent **watchdog supervisor**, pluggable **Restic/Rclone backups**, and an optional **Antigravity (`agy`) Gemini operator**.
+
+**[Read the Full Documentation →](https://damiaojr.github.io/foundryctl/)** · [Getting Started](docs/getting-started.md) · [DM Workflows](docs/dm-workflows.md) · [Backups & Sync](docs/backups-and-sync.md) · [Tunnels](docs/tunnels.md) · [Security & SRE](docs/security-and-sre.md) · [CLI Reference](docs/cli-reference.md) · [Changelog](CHANGELOG.md)
+
+Works anywhere rootless Podman and Python 3.12+ are available; optional desktop, `systemd`, `restic`, `rclone`, and AI integrations degrade gracefully when absent. Every subcommand supports a universal `--json` contract with deterministic schemas and exit codes.
 
 ## Prerequisites
 
@@ -156,9 +163,13 @@ foundryctl assets audit [--min-mb 2] [--top 20] [--upload-mbps 10]
 ## Development & Testing
 
 ```bash
-uv sync --dev
+uv sync --dev --group docs
 uv run pytest -v
+uv run python scripts/generate_cli_docs.py --check
+uv run --group docs mkdocs build --strict
 desktop-file-validate share/foundryctl.desktop
 ```
 
-All tests are hermetic, isolated to temporary `XDG_*` directories with mocked Podman, HTTP, `restic`, `systemd`, `agy`, and desktop interfaces.
+To preview the documentation site locally with live reload, run `uv run --group docs mkdocs serve`.
+
+All tests are hermetic, isolated to temporary `XDG_*` directories with mocked Podman, HTTP, `restic`, `rclone`, `systemd`, `agy`, and desktop interfaces.

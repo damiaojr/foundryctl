@@ -1,0 +1,78 @@
+site_name: foundryctl
+site_description: Standalone Linux rootless Podman + Cloudflare Tunnel controller, watchdog, and Gemini operator for FoundryVTT
+site_url: https://damiaojr.github.io/foundryctl/
+repo_url: https://github.com/damiaojr/foundryctl
+repo_name: damiaojr/foundryctl
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  logo: assets/logo.svg
+  favicon: assets/logo.svg
+  palette:
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: deep purple
+      accent: amber
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: deep purple
+      accent: amber
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.instant
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.tabs.link
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/damiaojr/foundryctl
+      name: foundryctl on GitHub
+
+nav:
+  - Home: index.md
+  - Getting Started: getting-started.md
+  - Guides:
+      - DM Workflows: dm-workflows.md
+      - Backups & Offsite Sync: backups-and-sync.md
+      - Cloudflare Tunnels: tunnels.md
+      - Security & SRE: security-and-sre.md
+      - Omarchy & AI Operator: omarchy-and-ai.md
+  - CLI Reference: cli-reference.md
+  - Changelog: changelog.md
