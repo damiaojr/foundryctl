@@ -17,6 +17,7 @@ ALLOWED_SECRET_KEYS: tuple[str, ...] = (
     "FOUNDRY_PASSWORD",
     "FOUNDRY_RELEASE_URL",
     "FOUNDRY_ADMIN_KEY",
+    "FOUNDRY_LICENSE_KEY",
     "CLOUDFLARE_TUNNEL_TOKEN",
 )
 ALLOWED_SECRET_KEY_SET = frozenset(ALLOWED_SECRET_KEYS)
@@ -26,6 +27,7 @@ REDACTED_SECRET_KEYS = frozenset(
         "FOUNDRY_PASSWORD",
         "FOUNDRY_RELEASE_URL",
         "FOUNDRY_ADMIN_KEY",
+        "FOUNDRY_LICENSE_KEY",
         "CLOUDFLARE_TUNNEL_TOKEN",
     }
 )
@@ -106,6 +108,15 @@ def unset_secret(key: str, paths: FoundryPaths | None = None) -> bool:
         del secrets[norm_key]
         save_secrets(secrets, paths)
     return existed
+
+
+def has_admin_key_configured(secrets: dict[str, str] | None = None, paths: FoundryPaths | None = None) -> bool:
+    """Return True if FoundryVTT admin key is configured via secret or Config/admin.txt."""
+    p = paths or get_paths()
+    loaded = secrets if secrets is not None else load_secrets(p)
+    if loaded.get("FOUNDRY_ADMIN_KEY"):
+        return True
+    return (p.data_dir / "Config" / "admin.txt").is_file()
 
 
 def has_local_foundry_cache(paths: FoundryPaths | None = None) -> bool:

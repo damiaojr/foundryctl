@@ -86,7 +86,8 @@ def test_cli_init_config_secrets_and_status_schema(
         "credentials_configured",
     }
 
-    # Verify --state-only fast path works cleanly
+    # Verify --state-only fast path works cleanly and state.json is 0600
+    assert stat.S_IMODE(os.stat(isolated_xdg.state_file).st_mode) == 0o600
     r_cached = runner.invoke(app, ["status", "--state-only", "--json"])
     assert r_cached.exit_code == 0
     assert json.loads(r_cached.output)["server"]["port"] == 30123
@@ -137,26 +138,39 @@ def test_cli_backup_worlds_and_version(isolated_xdg: FoundryPaths, monkeypatch: 
     assert r_wdef.exit_code == 0
     assert json.loads(r_wdef.output)["world"] == "phandelver"
 
-    r_bk = runner.invoke(app, ["backup", "create", "--label", "pre-game", "--json"])
+    r_bk = runner.invoke(
+        app,
+        ["backup", "create", "--label", "pre-game", "--pin", "--compression", "zstd", "--quiesce", "--json"],
+    )
     assert r_bk.exit_code == 0, r_bk.output
-    bk_id = json.loads(r_bk.output)["backup"]["id"]
+    bk_payload = json.loads(r_bk.output)
+    bk_id = bk_payload["backup"]["id"]
+    assert bk_payload["backup"]["pinned"] is True
+    assert bk_payload["backup"]["compression"] == "zstd"
+    assert bk_payload["backup"]["filename"].endswith(".tar.zst")
+    assert "warnings" in bk_payload
 
     r_bk_list = runner.invoke(app, ["backup", "list", "--json"])
     assert r_bk_list.exit_code == 0
     assert json.loads(r_bk_list.output)["count"] == 1
 
-    r_bk_res = runner.invoke(app, ["backup", "restore", bk_id, "--no-stop-server", "--json"])
+    # Phase 3: backup restore requires --yes in non-TTY
+    r_bk_confirm = runner.invoke(app, ["backup", "restore", bk_id, "--no-stop-server", "--json"])
+    assert r_bk_confirm.exit_code != 0
+    assert json.loads(r_bk_confirm.output)["code"] == "confirmation_required"
+
+    r_bk_res = runner.invoke(app, ["backup", "restore", bk_id, "--no-stop-server", "--yes", "--json"])
     assert r_bk_res.exit_code == 0, r_bk_res.output
     assert json.loads(r_bk_res.output)["restored_id"] == bk_id
 
     # B2: restore without sidecar fails by default and succeeds with --allow-unverified
     (isolated_xdg.backups_dir / f"{bk_id}.json").unlink()
-    r_bk_fail = runner.invoke(app, ["backup", "restore", bk_id, "--no-stop-server", "--json"])
+    r_bk_fail = runner.invoke(app, ["backup", "restore", bk_id, "--no-stop-server", "--yes", "--json"])
     assert r_bk_fail.exit_code != 0
     assert json.loads(r_bk_fail.output)["code"] == "backup_error"
 
     r_bk_unver = runner.invoke(
-        app, ["backup", "restore", f"{bk_id}.tar.gz", "--no-stop-server", "--allow-unverified", "--json"]
+        app, ["backup", "restore", f"{bk_id}.tar.zst", "--no-stop-server", "--allow-unverified", "--yes", "--json"]
     )
     assert r_bk_unver.exit_code == 0, r_bk_unver.output
     assert json.loads(r_bk_unver.output)["restored_id"] == bk_id
@@ -175,6 +189,7 @@ def test_cli_doctor_url_copy_logs_watchdog_agent_and_upgrade(
     monkeypatch.setattr("foundryctl.podman.shutil.which", lambda name: "/usr/bin/podman" if name == "podman" else None)
     monkeypatch.setattr("foundryctl.podman.get_podman_version", lambda: "podman version 5.3.0")
     monkeypatch.setattr("foundryctl.status.get_podman_version", lambda: "podman version 5.3.0")
+    monkeypatch.setattr("foundryctl.status.check_podman_unshare", lambda: (True, "Rootless Podman user namespace OK."))
     monkeypatch.setattr("foundryctl.podman.inspect_container", lambda name: None)
     monkeypatch.setattr("foundryctl.podman.container_exists", lambda name: False)
     monkeypatch.setattr("foundryctl.agent.shutil.which", lambda name: None)
@@ -185,12 +200,16 @@ def test_cli_doctor_url_copy_logs_watchdog_agent_and_upgrade(
     doc_data = json.loads(r_doc.output)
     assert doc_data["ok"] is True
     assert any(c["name"] == "podman" and c["status"] == "ok" for c in doc_data["checks"])
+    assert any(c["name"] == "podman_unshare" and c["status"] == "ok" for c in doc_data["checks"])
+    assert any(c["name"] == "disk_space" for c in doc_data["checks"])
+    assert any(c["name"] == "tunnel_mode" and c["status"] == "ok" for c in doc_data["checks"])
 
     # M1: url --copy --json must pass stdout=DEVNULL, stderr=DEVNULL, start_new_session=True (never capture_output)
     wl_copy_calls: list[dict[str, Any]] = []
-    monkeypatch.setattr("foundryctl.cli.shutil.which", lambda name: "/usr/bin/wl-copy" if name == "wl-copy" else None)
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-1")
+    monkeypatch.setattr("foundryctl.cli.common.shutil.which", lambda name: "/usr/bin/wl-copy" if name == "wl-copy" else None)
     monkeypatch.setattr(
-        "foundryctl.cli.subprocess.run",
+        "foundryctl.cli.common.subprocess.run",
         lambda cmd, **kw: (wl_copy_calls.append({"cmd": cmd, **kw}), type("P", (), {"returncode": 0})())[1],
     )
     r_url = runner.invoke(app, ["url", "--copy", "--json"])
@@ -221,7 +240,7 @@ def test_cli_doctor_url_copy_logs_watchdog_agent_and_upgrade(
 
     # upgrade --json (mock pull_images)
     monkeypatch.setattr(
-        "foundryctl.cli.pull_images",
+        "foundryctl.cli.server.pull_images",
         lambda cfg, include_tunnel=True: {"pulled": [cfg.server.image, cfg.tunnel.image]},
     )
     r_upg = runner.invoke(app, ["upgrade", "--json"])
@@ -361,3 +380,74 @@ def test_cli_worlds_create_and_package_update(
     assert partial_data["ok"] is False
     assert partial_data["error_count"] == 1
     assert partial_data["results"][0]["status"] == "error"
+
+
+def test_cli_start_restart_allow_unprotected_and_lock_released_before_wait(
+    isolated_xdg: FoundryPaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from foundryctl.models import ServerStatus, TunnelStatus
+    from foundryctl.paths import file_lock
+
+    monkeypatch.setattr("foundryctl.podman.shutil.which", lambda name: None)
+    monkeypatch.setattr("foundryctl.agent.shutil.which", lambda name: None)
+
+    calls: list[tuple[str, bool, bool]] = []
+    lock_free_during_wait: list[bool] = []
+
+    def fake_start(cfg: Any, paths: Any, *, wait: bool = True, allow_unprotected: bool = False) -> Any:
+        calls.append(("start", wait, allow_unprotected))
+        return ServerStatus(state="starting"), TunnelStatus(state="starting")
+
+    def fake_restart(cfg: Any, paths: Any, *, wait: bool = True, allow_unprotected: bool = False) -> Any:
+        calls.append(("restart", wait, allow_unprotected))
+        return ServerStatus(state="starting"), TunnelStatus(state="starting")
+
+    def fake_wait(cfg: Any, paths: Any) -> Any:
+        try:
+            with file_lock(isolated_xdg.stack_lock_file, blocking=False, reentrant=False):
+                lock_free_during_wait.append(True)
+        except BlockingIOError:
+            lock_free_during_wait.append(False)
+        return ServerStatus(state="running", healthy=True), TunnelStatus(state="connected")
+
+    monkeypatch.setattr("foundryctl.cli.server.start_stack", fake_start)
+    monkeypatch.setattr("foundryctl.cli.server.restart_stack", fake_restart)
+    monkeypatch.setattr("foundryctl.cli.server.wait_for_stack_ready", fake_wait)
+
+    r_start = runner.invoke(app, ["start", "--allow-unprotected", "--json"])
+    assert r_start.exit_code == 0, r_start.output
+    r_restart = runner.invoke(app, ["restart", "--allow-unprotected", "--json"])
+    assert r_restart.exit_code == 0, r_restart.output
+
+    assert calls == [("start", False, True), ("restart", False, True)]
+    assert lock_free_during_wait == [True, True]
+
+    # Phase 2: foundryctl tunnel restart --json (and probes health=True on refresh_status)
+    tun_restart_calls: list[bool] = []
+    probe_health_flags: list[bool] = []
+    orig_refresh = __import__("foundryctl.cli.server", fromlist=["refresh_status"]).refresh_status
+
+    def fake_restart_tunnel(cfg: Any, paths: Any, secrets: Any = None, wait: bool = True) -> TunnelStatus:
+        tun_restart_calls.append(wait)
+        return TunnelStatus(
+            enabled=True,
+            mode="quick",
+            state="connected",
+            public_url="https://fresh-griffin-7.trycloudflare.com",
+        )
+
+    def spy_refresh(cfg: Any, paths: Any, *, probe_health: bool = True, write_state: bool = True) -> Any:
+        probe_health_flags.append(probe_health)
+        return orig_refresh(cfg, paths, probe_health=probe_health, write_state=write_state)
+
+    monkeypatch.setattr("foundryctl.cli.server.restart_tunnel", fake_restart_tunnel)
+    monkeypatch.setattr("foundryctl.cli.server.refresh_status", spy_refresh)
+    r_tun = runner.invoke(app, ["tunnel", "restart", "--json"])
+    assert r_tun.exit_code == 0, r_tun.output
+    tun_data = json.loads(r_tun.output)
+    assert tun_data["ok"] is True
+    assert tun_data["tunnel"]["state"] == "connected"
+    assert tun_data["tunnel"]["public_url"] == "https://fresh-griffin-7.trycloudflare.com"
+    assert tun_restart_calls == [True]
+    assert probe_health_flags == [True]

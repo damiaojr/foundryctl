@@ -11,6 +11,8 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 from foundryctl.agent import diagnose as agent_diagnose
@@ -27,12 +29,20 @@ from foundryctl.paths import (
     utc_now_iso,
     watchdog_state_lock,
 )
-from foundryctl.podman import get_container_logs, get_server_status, get_tunnel_status, restart_stack
-from foundryctl.secrets import load_secrets
+from foundryctl.podman import (
+    get_container_logs,
+    get_server_status,
+    get_tunnel_status,
+    restart_stack,
+    restart_tunnel,
+)
+from foundryctl.secrets import load_secrets, redact
 
 SYSTEMD_UNIT_NAME = "foundryctl-watchdog.service"
 WATCHDOG_CMDLINE_HINTS = ("foundryctl",)
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]+")
+WATCHDOG_LOG_MAX_BYTES = 1_048_576  # 1 MiB
+WAKE_JUMP_THRESHOLD_SECONDS = 15.0
 
 
 def sanitize_notification_text(text: str) -> str:
@@ -53,7 +63,7 @@ def _load_watchdog_state_unlocked(paths: FoundryPaths) -> WatchdogState:
 
 def _save_watchdog_state_unlocked(state: WatchdogState, paths: FoundryPaths) -> None:
     paths.ensure_dirs()
-    atomic_write_json(paths.watchdog_state_file, state.model_dump(), mode=0o644)
+    atomic_write_json(paths.watchdog_state_file, state.model_dump(), mode=0o600)
 
 
 def load_watchdog_state(paths: FoundryPaths | None = None) -> WatchdogState:
@@ -156,7 +166,7 @@ def get_watchdog_status(cfg: AppConfig, paths: FoundryPaths | None = None) -> Wa
 
     pid = read_watchdog_pid(p)
     if pid is not None:
-        managed_by = wstate.managed_by if wstate.managed_by in {"systemd", "pid"} else "pid"
+        managed_by = wstate.managed_by if wstate.managed_by in {"systemd-user", "systemd", "pid"} else "pid"
         return WatchdogStatus(
             running=True,
             pid=pid,
@@ -167,13 +177,13 @@ def get_watchdog_status(cfg: AppConfig, paths: FoundryPaths | None = None) -> Wa
             last_incident=wstate.last_incident,
         )
 
-    if wstate.managed_by == "systemd":
+    if wstate.managed_by in {"systemd-user", "systemd"}:
         sd_active, sd_pid = _systemd_unit_active()
         if sd_active:
             return WatchdogStatus(
                 running=True,
                 pid=sd_pid,
-                managed_by="systemd",
+                managed_by=wstate.managed_by,
                 restart_count=wstate.restart_count,
                 last_check_at=wstate.last_check_at,
                 escalation_enabled=escalation,
@@ -224,12 +234,65 @@ def send_notification(
 
 def _append_log(paths: FoundryPaths, message: str) -> None:
     paths.ensure_dirs()
-    line = f"[{utc_now_iso()}] {message}\n"
     try:
-        with paths.watchdog_log_file.open("a", encoding="utf-8") as handle:
+        loaded_secrets = load_secrets(paths)
+    except Exception:
+        loaded_secrets = {}
+    safe_message = redact(message, loaded_secrets)
+    line = f"[{utc_now_iso()}] {safe_message}\n"
+    try:
+        log_file = paths.watchdog_log_file
+        if log_file.exists():
+            try:
+                if log_file.stat().st_size > WATCHDOG_LOG_MAX_BYTES:
+                    rotated = log_file.with_name(f"{log_file.name}.1")
+                    os.replace(log_file, rotated)
+                    try:
+                        os.chmod(rotated, 0o600)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+        fd = os.open(
+            str(log_file),
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+            0o600,
+        )
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
             handle.write(line)
     except OSError:
         pass
+
+
+def _read_boot_id() -> str | None:
+    try:
+        raw = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        return raw or None
+    except OSError:
+        return None
+
+
+def _epoch_to_iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _iso_to_epoch(raw: str | None) -> float | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
 
 
 def _sleep_interruptible_backoff(
@@ -260,6 +323,8 @@ def watchdog_tick(
     *,
     sleep_fn: Callable[[float], None] = time.sleep,
     stop_check: Callable[[], bool] | None = None,
+    wall_clock_fn: Callable[[], float] = time.time,
+    mono_clock_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     """Execute one deterministic, lock-safe watchdog health check + recovery/escalation tick."""
     from foundryctl.status import refresh_status, run_doctor
@@ -267,12 +332,67 @@ def watchdog_tick(
     p = paths or get_paths()
     p.ensure_dirs()
     secrets = load_secrets(p)
-    now = utc_now_iso()
+    cur_wall = float(wall_clock_fn())
+    cur_mono = float(mono_clock_fn())
+    cur_boot_id = _read_boot_id()
+    now = _epoch_to_iso(cur_wall)
+    resume_detected = False
 
     def _touch_check(st: WatchdogState) -> None:
+        nonlocal resume_detected
         st.last_check_at = now
+        prev_boot_id = st.metadata.get("boot_id")
+        if prev_boot_id is not None and cur_boot_id is not None and prev_boot_id != cur_boot_id:
+            # Reboot invalidated all persisted monotonic timestamps
+            st.metadata.pop("wake_grace_until_mono", None)
+            st.metadata.pop("last_tick_mono", None)
+            st.metadata.pop("last_tick_wall", None)
+
+        prev_wall = st.metadata.get("last_tick_wall")
+        prev_mono = st.metadata.get("last_tick_mono")
+        if isinstance(prev_wall, (int, float)) and isinstance(prev_mono, (int, float)):
+            wall_delta = cur_wall - float(prev_wall)
+            mono_delta = cur_mono - float(prev_mono)
+            if mono_delta >= 0.0 and (wall_delta - mono_delta) > WAKE_JUMP_THRESHOLD_SECONDS:
+                resume_detected = True
+                if cfg.watchdog.wake_grace_seconds > 0:
+                    st.wake_grace_until = _epoch_to_iso(cur_wall + cfg.watchdog.wake_grace_seconds)
+                    st.metadata["wake_grace_until_mono"] = cur_mono + cfg.watchdog.wake_grace_seconds
+        st.metadata["last_tick_wall"] = cur_wall
+        st.metadata["last_tick_mono"] = cur_mono
+        if cur_boot_id is not None:
+            st.metadata["boot_id"] = cur_boot_id
 
     wstate = _update_watchdog_state(p, _touch_check)
+    if resume_detected and cfg.watchdog.wake_grace_seconds > 0:
+        _append_log(p, f"System resume detected; granting {cfg.watchdog.wake_grace_seconds}s wake grace period")
+
+    in_wake_grace = False
+    grace_mono = wstate.metadata.get("wake_grace_until_mono")
+    same_boot = cur_boot_id is None or wstate.metadata.get("boot_id") in (None, cur_boot_id)
+    use_wall_fallback = False
+    if same_boot and isinstance(grace_mono, (int, float)):
+        remaining_mono = float(grace_mono) - cur_mono
+        if 0.0 < remaining_mono <= float(cfg.watchdog.wake_grace_seconds):
+            in_wake_grace = True
+        elif remaining_mono > float(cfg.watchdog.wake_grace_seconds):
+            # Monotonic clock is stale (e.g., across a reboot without boot_id) — fall back to wall clock
+            use_wall_fallback = True
+    else:
+        use_wall_fallback = True
+
+    if use_wall_fallback and wstate.wake_grace_until:
+        grace_epoch = _iso_to_epoch(wstate.wake_grace_until)
+        if grace_epoch is not None and cur_wall < grace_epoch:
+            in_wake_grace = True
+
+    if not in_wake_grace and (wstate.wake_grace_until is not None or "wake_grace_until_mono" in wstate.metadata):
+        def _clear_expired_grace(st: WatchdogState) -> None:
+            st.wake_grace_until = None
+            st.metadata.pop("wake_grace_until_mono", None)
+
+        wstate = _update_watchdog_state(p, _clear_expired_grace)
+
     srv = get_server_status(cfg, probe_health=True)
     tun = get_tunnel_status(cfg, secrets=secrets)
 
@@ -290,24 +410,37 @@ def watchdog_tick(
             def _reset_healthy(st: WatchdogState) -> None:
                 st.restart_count = 0
                 st.metadata["escalated"] = False
+                st.wake_grace_until = None
+                st.metadata.pop("wake_grace_until_mono", None)
+                if tun.enabled and tun.state == "connected" and tun.public_url:
+                    st.metadata["last_public_url"] = tun.public_url
                 st.last_check_at = now
 
             wstate = _update_watchdog_state(p, _reset_healthy)
             action = "healthy"
+        elif in_wake_grace:
+            action = "wake_grace"
         else:
             reasons: list[str] = []
             if not server_ok:
                 reasons.append(f"server={srv.state}" + (f" ({srv.error})" if srv.error else ""))
             if not tunnel_ok:
                 reasons.append(f"tunnel={tun.state}" + (f" ({tun.error})" if tun.error else ""))
-            incident = "Unexpected failure: " + ", ".join(reasons)
+            incident = redact("Unexpected failure: " + ", ".join(reasons), secrets)
+            tunnel_only = bool(srv.healthy and not tunnel_ok)
+            previous_public_url = tun.public_url or (
+                wstate.metadata.get("last_public_url")
+                if isinstance(wstate.metadata.get("last_public_url"), str)
+                else None
+            )
 
             if wstate.restart_count < cfg.watchdog.max_restarts:
                 backoff = min(120, cfg.watchdog.backoff_base_seconds * (2**wstate.restart_count))
                 attempt_num = wstate.restart_count + 1
+                target_label = "tunnel restart" if tunnel_only else "restart"
                 _append_log(
                     p,
-                    f"{incident} — restart attempt {attempt_num}/{cfg.watchdog.max_restarts} "
+                    f"{incident} — {target_label} attempt {attempt_num}/{cfg.watchdog.max_restarts} "
                     f"after {backoff}s backoff.",
                 )
                 proceed = _sleep_interruptible_backoff(
@@ -343,15 +476,37 @@ def watchdog_tick(
                     action = "aborted"
                 else:
                     try:
-                        restart_stack(cfg, p, wait=True)
-                        action = "restarted"
+                        if tunnel_only:
+                            new_tun = restart_tunnel(cfg, p, secrets, wait=True)
+                            action = "restarted_tunnel"
+                        else:
+                            _, new_tun = restart_stack(cfg, p, wait=True)
+                            action = "restarted"
+
+                        if cfg.tunnel.mode == "quick" and new_tun.state == "connected" and new_tun.public_url:
+                            new_url = new_tun.public_url
+                            _update_watchdog_state(
+                                p,
+                                lambda st: st.metadata.__setitem__("last_public_url", new_url),
+                            )
+                            if new_url != previous_public_url and (tunnel_only or previous_public_url is not None):
+                                _append_log(p, f"Quick Tunnel recovered with new invite URL: {new_url}")
+                                safe_body = redact(
+                                    f"Tunnel reconnected. New Quick Tunnel URL: {new_url}",
+                                    secrets,
+                                )
+                                send_notification(
+                                    redact("FoundryVTT New Invite URL", secrets),
+                                    safe_body,
+                                    urgency="normal",
+                                )
                     except FoundryError as exc:
-                        err_msg = f"{incident}; restart failed: {exc}"
+                        err_msg = redact(f"{incident}; restart failed: {exc}", secrets)
                         _update_watchdog_state(p, lambda st: setattr(st, "last_incident", err_msg))
                         _append_log(p, f"Restart failed: {exc}")
                         action = "restart_failed"
             else:
-                exhausted_msg = f"{incident} (max restarts {cfg.watchdog.max_restarts} exhausted)"
+                exhausted_msg = redact(f"{incident} (max restarts {cfg.watchdog.max_restarts} exhausted)", secrets)
                 should_escalate_now = False
 
                 def _mark_exhausted(st: WatchdogState) -> None:
@@ -393,7 +548,7 @@ def watchdog_tick(
                                 ),
                             }
                             diag = agent_diagnose(cfg, p, reason=exhausted_msg, context=diag_ctx)
-                            summary = str(diag.get("summary") or "Diagnosis saved.")
+                            summary = redact(str(diag.get("summary") or "Diagnosis saved."), secrets)
                             _append_log(p, f"Agent diagnosis completed: {summary[:200]}")
                             send_notification(
                                 "FoundryVTT Gemini Diagnosis",
@@ -423,6 +578,8 @@ def run_watchdog_loop(
     *,
     max_iterations: int | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    wall_clock_fn: Callable[[], float] = time.time,
+    mono_clock_fn: Callable[[], float] = time.monotonic,
 ) -> None:
     """Run the watchdog supervision loop in the current process with single-instance lock & signal handling."""
     p = paths or get_paths()
@@ -444,7 +601,19 @@ def run_watchdog_loop(
     prev_term = signal.signal(signal.SIGTERM, _handle_signal)
     prev_int = signal.signal(signal.SIGINT, _handle_signal)
 
-    atomic_write_text(p.watchdog_pid_file, f"{os.getpid()}\n", mode=0o644)
+    atomic_write_text(p.watchdog_pid_file, f"{os.getpid()}\n", mode=0o600)
+    init_wall = float(wall_clock_fn())
+    init_mono = float(mono_clock_fn())
+    init_boot_id = _read_boot_id()
+
+    def _seed_clocks(st: WatchdogState) -> None:
+        st.metadata["last_tick_wall"] = init_wall
+        st.metadata["last_tick_mono"] = init_mono
+        st.metadata.pop("wake_grace_until_mono", None)
+        if init_boot_id is not None:
+            st.metadata["boot_id"] = init_boot_id
+
+    _update_watchdog_state(p, _seed_clocks)
     _append_log(p, f"Watchdog started (pid={os.getpid()}, interval={config.watchdog.interval_seconds}s).")
 
     iterations = 0
@@ -452,7 +621,14 @@ def run_watchdog_loop(
         while not stop_requested:
             config = load_config(p)
             try:
-                watchdog_tick(config, p, sleep_fn=sleep_fn, stop_check=lambda: stop_requested)
+                watchdog_tick(
+                    config,
+                    p,
+                    sleep_fn=sleep_fn,
+                    stop_check=lambda: stop_requested,
+                    wall_clock_fn=wall_clock_fn,
+                    mono_clock_fn=mono_clock_fn,
+                )
             except Exception as exc:
                 _append_log(p, f"Watchdog tick error: {exc}")
             iterations += 1
@@ -477,13 +653,51 @@ def run_watchdog_loop(
         lock_ctx.__exit__(None, None, None)
 
 
-def _build_systemd_setenv_args() -> list[str]:
-    args: list[str] = []
-    for var in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "PATH"):
+def _systemd_escape(value: str) -> str:
+    if "\n" in value or "\r" in value:
+        raise WatchdogError("Control characters (CR/LF) are not allowed in systemd unit values.")
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+
+
+def _resolve_watchdog_exec_start() -> str:
+    foundryctl_bin = shutil.which("foundryctl")
+    if not foundryctl_bin:
+        candidate = Path(sys.executable).with_name("foundryctl")
+        if candidate.exists():
+            foundryctl_bin = str(candidate)
+    if foundryctl_bin:
+        abs_bin = os.path.abspath(foundryctl_bin)
+        return f'"{_systemd_escape(abs_bin)}" watchdog run'
+    abs_py = os.path.abspath(sys.executable)
+    return f'"{_systemd_escape(abs_py)}" -m foundryctl.watchdog'
+
+
+def _render_systemd_unit_content() -> str:
+    exec_start = _resolve_watchdog_exec_start()
+    env_lines: list[str] = []
+    for var in ("PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
         val = os.environ.get(var)
         if val:
-            args.append(f"--setenv={var}={val}")
-    return args
+            env_lines.append(f'Environment="{var}={_systemd_escape(val)}"')
+    lines = [
+        "[Unit]",
+        "Description=foundryctl FoundryVTT Watchdog",
+        "After=network-online.target",
+        "",
+        "[Service]",
+        "Type=simple",
+        f"ExecStart={exec_start}",
+        "Restart=on-failure",
+        "RestartSec=5",
+        *env_lines,
+        "StandardOutput=journal",
+        "StandardError=journal",
+        "",
+        "[Install]",
+        "WantedBy=default.target",
+        "",
+    ]
+    return "\n".join(lines)
 
 
 def start_watchdog(
@@ -492,7 +706,7 @@ def start_watchdog(
     *,
     prefer_systemd: bool = True,
 ) -> WatchdogStatus:
-    """Start the background watchdog daemon via systemd-run --user or detached subprocess."""
+    """Start the background watchdog daemon via a persistent systemd --user unit or detached subprocess."""
     p = paths or get_paths()
     p.ensure_dirs()
     current = get_watchdog_status(cfg, p)
@@ -501,35 +715,51 @@ def start_watchdog(
 
     run_cmd = [sys.executable, "-m", "foundryctl.watchdog"]
 
-    systemd_run = shutil.which("systemd-run") if prefer_systemd else None
-    if systemd_run:
-        sd_cmd = [
-            systemd_run,
-            "--user",
-            f"--unit={SYSTEMD_UNIT_NAME}",
-            "--collect",
-            "--description=foundryctl FoundryVTT Watchdog",
-            *_build_systemd_setenv_args(),
-            *run_cmd,
-        ]
+    systemctl = shutil.which("systemctl") if prefer_systemd else None
+    if systemctl:
+        unit_file = p.systemd_user_unit_file
         try:
-            proc = subprocess.run(sd_cmd, capture_output=True, text=True, timeout=10, check=False)
-            if proc.returncode == 0:
-                _update_watchdog_state(p, lambda st: setattr(st, "managed_by", "systemd"))
-                for _ in range(15):
-                    st = get_watchdog_status(cfg, p)
-                    if st.running:
-                        return st
-                    time.sleep(0.1)
-                raise WatchdogError(
-                    f"systemd unit {SYSTEMD_UNIT_NAME} was submitted but did not report running."
+            atomic_write_text(unit_file, _render_systemd_unit_content(), mode=0o644)
+            reload_proc = subprocess.run(
+                [systemctl, "--user", "daemon-reload"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if reload_proc.returncode == 0:
+                start_proc = subprocess.run(
+                    [systemctl, "--user", "start", SYSTEMD_UNIT_NAME],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
                 )
+                if start_proc.returncode == 0:
+                    _update_watchdog_state(p, lambda st: setattr(st, "managed_by", "systemd-user"))
+                    for _ in range(15):
+                        st = get_watchdog_status(cfg, p)
+                        if st.running:
+                            return st
+                        time.sleep(0.1)
+                    raise WatchdogError(
+                        f"systemd unit {SYSTEMD_UNIT_NAME} was started but did not report running."
+                    )
         except (OSError, subprocess.TimeoutExpired):
             pass
 
     # Clean detached subprocess fallback
     try:
-        log_handle = p.watchdog_log_file.open("a", encoding="utf-8")
+        log_fd = os.open(
+            str(p.watchdog_log_file),
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+            0o600,
+        )
+        try:
+            os.fchmod(log_fd, 0o600)
+        except OSError:
+            pass
+        log_handle = os.fdopen(log_fd, "a", encoding="utf-8")
         try:
             proc = subprocess.Popen(
                 run_cmd,
@@ -543,7 +773,7 @@ def start_watchdog(
     except OSError as exc:
         raise WatchdogError(f"Failed to start watchdog process: {exc}") from exc
 
-    atomic_write_text(p.watchdog_pid_file, f"{proc.pid}\n", mode=0o644)
+    atomic_write_text(p.watchdog_pid_file, f"{proc.pid}\n", mode=0o600)
     _update_watchdog_state(p, lambda st: setattr(st, "managed_by", "pid"))
 
     # Verify process didn't exit immediately on startup
@@ -570,7 +800,7 @@ def stop_watchdog(cfg: AppConfig, paths: FoundryPaths | None = None) -> dict[str
     wstate = load_watchdog_state(p)
     stopped = False
 
-    if wstate.managed_by == "systemd":
+    if wstate.managed_by in {"systemd-user", "systemd"}:
         systemctl = shutil.which("systemctl")
         if systemctl:
             proc = subprocess.run(

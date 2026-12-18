@@ -13,7 +13,12 @@ import pytest
 from foundryctl.backups import list_backups
 from foundryctl.errors import DataError
 from foundryctl.foundry_data import (
+    _PinnedHTTPSConnection,
+    _RejectHTTPHandler,
     _SafeHTTPSRedirectHandler,
+    _download_bytes,
+    _download_to_file,
+    _validate_safe_hostname,
     create_world,
     install_package,
     list_modules,
@@ -604,3 +609,111 @@ def test_update_packages_check_apply_backup_all_and_security(
     )
     with pytest.raises(DataError, match="https://"):
         update_packages("module", package_id="insecure-mod", paths=isolated_xdg)
+
+
+def test_dns_ssrf_resolution_and_streaming_download_limits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    # 1. DNS rebinding SSRF protection: reject any hostname resolving to non-global/private/tunnelled IPs
+    for bad_ip in (
+        "127.0.0.1",
+        "10.0.0.5",
+        "100.64.0.1",
+        "192.168.1.10",
+        "192.0.2.1",
+        "169.254.169.254",
+        "224.0.0.1",
+        "240.0.0.1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "2002:7f00:0001::1",
+        "2001:0000:4136:e378:8000:63bf:f5ff:fffe",
+    ):
+        family = socket.AF_INET6 if ":" in bad_ip else socket.AF_INET
+        sockaddr = (bad_ip, 0, 0, 0) if ":" in bad_ip else (bad_ip, 0)
+        monkeypatch.setattr(
+            "foundryctl.foundry_data.socket.getaddrinfo",
+            lambda _h, _p, type=0, _f=family, _sa=sockaddr: [(_f, socket.SOCK_STREAM, 6, "", _sa)],
+        )
+        with pytest.raises(DataError, match="disallowed non-public IP"):
+            _validate_safe_hostname("rebind.attacker.example")
+
+    # 1b. _PinnedHTTPSConnection connects to pinned IP while preserving TLS SNI server_hostname
+    connect_calls: list[tuple[str, int]] = []
+    wrap_calls: list[str] = []
+
+    class FakeContext:
+        def wrap_socket(self, sock: Any, server_hostname: str | None = None) -> Any:
+            wrap_calls.append(str(server_hostname))
+            return sock
+
+    monkeypatch.setattr(
+        "foundryctl.foundry_data.socket.create_connection",
+        lambda addr, timeout=None, source_address=None: (connect_calls.append(addr), object())[1],
+    )
+    conn = _PinnedHTTPSConnection("example.org", 443, pinned_ip="93.184.216.34", context=FakeContext())  # type: ignore[arg-type]
+    conn.connect()
+    assert connect_calls == [("93.184.216.34", 443)]
+    assert wrap_calls == ["example.org"]
+
+    # 1c. _RejectHTTPHandler explicitly rejects plaintext http://
+    import urllib.request
+
+    with pytest.raises(DataError, match="Plaintext http://"):
+        _RejectHTTPHandler().http_open(urllib.request.Request("http://example.org/file"))
+
+    # Unresolvable host fails cleanly with DataError
+    def fail_dns(*_args: Any, **_kwargs: Any) -> Any:
+        raise socket.gaierror(-2, "Name or service not known")
+
+    monkeypatch.setattr("foundryctl.foundry_data.socket.getaddrinfo", fail_dns)
+    with pytest.raises(DataError, match="could not be resolved"):
+        _validate_safe_hostname("does-not-exist.invalid")
+
+    # Public IP passes cleanly
+    monkeypatch.setattr(
+        "foundryctl.foundry_data.socket.getaddrinfo",
+        lambda _h, _p, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+    _validate_safe_hostname("public.example.org")
+
+    # 2. Streaming download enforces max_bytes mid-stream and deletes partial file on overflow
+    class ChunkedResp:
+        def __init__(self, payload: bytes, url: str) -> None:
+            self._buf = io.BytesIO(payload)
+            self._url = url
+
+        def geturl(self) -> str:
+            return self._url
+
+        def __enter__(self) -> "ChunkedResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+    monkeypatch.setattr(
+        "foundryctl.foundry_data._open_url",
+        lambda req, timeout=30: ChunkedResp(b"X" * 2048, req.full_url),
+    )
+
+    dest = tmp_path / "streamed.zip"
+    written = _download_to_file("https://public.example.org/ok.zip", dest, max_bytes=4096, label="test archive")
+    assert written == 2048
+    assert dest.read_bytes() == b"X" * 2048
+
+    dest_over = tmp_path / "overflow.zip"
+    with pytest.raises(DataError, match="exceeds maximum allowed size"):
+        _download_to_file("https://public.example.org/big.zip", dest_over, max_bytes=512, label="test archive")
+    assert not dest_over.exists()
+
+    # _download_bytes also enforces max_bytes via SpooledTemporaryFile
+    assert _download_bytes("https://public.example.org/ok.json", max_bytes=4096, label="manifest") == b"X" * 2048
+    with pytest.raises(DataError, match="exceeds maximum allowed size"):
+        _download_bytes("https://public.example.org/big.json", max_bytes=512, label="manifest")

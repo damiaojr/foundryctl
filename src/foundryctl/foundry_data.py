@@ -8,6 +8,8 @@ import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import stat
 import tempfile
 import urllib.error
@@ -41,7 +43,34 @@ def _validate_package_id(pkg_id: str, kind: str) -> str:
     return cleaned
 
 
-def _validate_safe_hostname(hostname: str, label: str = "URL") -> None:
+def _check_public_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    hostname: str,
+    label: str,
+) -> None:
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            _check_public_ip(ip.ipv4_mapped, hostname, label)
+        if ip.sixtofour is not None:
+            _check_public_ip(ip.sixtofour, hostname, label)
+        if ip.teredo is not None:
+            server_ip, client_ip = ip.teredo
+            _check_public_ip(server_ip, hostname, label)
+            _check_public_ip(client_ip, hostname, label)
+    if (
+        not ip.is_global
+        or ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        raise DataError(f"{label} points to a disallowed non-public IP address: {hostname!r} ({ip})")
+
+
+def _validate_safe_hostname(hostname: str, label: str = "URL") -> str:
+    """Validate hostname/IP is globally routable and return a pinned validated IP string."""
     host = hostname.strip().rstrip(".").lower()
     if not host:
         raise DataError(f"{label} is missing a hostname.")
@@ -50,21 +79,98 @@ def _validate_safe_hostname(hostname: str, label: str = "URL") -> None:
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return
-    if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
-        raise DataError(f"{label} points to a disallowed non-public IP address: {hostname!r}")
+        ip = None
+    if ip is not None:
+        _check_public_ip(ip, hostname, label)
+        return str(ip)
+
+    try:
+        addr_infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise DataError(f"{label} hostname could not be resolved: {hostname!r} ({exc})") from exc
+    if not addr_infos:
+        raise DataError(f"{label} hostname resolved to no addresses: {hostname!r}")
+
+    validated_ips: list[str] = []
+    for info in addr_infos:
+        sockaddr = info[4]
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(raw_ip)
+        except ValueError as exc:
+            raise DataError(f"{label} resolved to an invalid IP address: {raw_ip!r}") from exc
+        _check_public_ip(resolved_ip, hostname, label)
+        validated_ips.append(str(resolved_ip))
+    return validated_ips[0]
+
+
+def _resolve_and_validate_https_url(url: str, label: str = "URL") -> tuple[str, str]:
+    clean_url = url.strip()
+    parsed = urllib.parse.urlparse(clean_url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc or not parsed.hostname:
+        raise DataError(f"{label} must be a valid https:// URL, got {url!r}")
+    pinned_ip = _validate_safe_hostname(parsed.hostname, label=label)
+    return clean_url, pinned_ip
 
 
 def _validate_https_url(url: str, label: str = "URL") -> str:
-    parsed = urllib.parse.urlparse(url.strip())
-    if parsed.scheme.lower() != "https" or not parsed.netloc or not parsed.hostname:
-        raise DataError(f"{label} must be a valid https:// URL, got {url!r}")
-    _validate_safe_hostname(parsed.hostname, label=label)
-    return url.strip()
+    clean_url, _ = _resolve_and_validate_https_url(url, label=label)
+    return clean_url
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinned to a pre-validated IP to prevent DNS-rebinding TOCTOU while keeping TLS SNI."""
+
+    def __init__(self, host: str, *args: Any, pinned_ip: str, **kwargs: Any) -> None:
+        super().__init__(host, *args, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        if self._tunnel_host:
+            self.sock = raw_sock
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self.host
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+
+
+class _RejectHTTPHandler(urllib.request.HTTPHandler):
+    """Reject any plaintext http:// request."""
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        raise DataError(f"Plaintext http:// URLs are not permitted: {req.full_url!r}")
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    """Open HTTPS connections pinned to a validated public IP without a second DNS resolution."""
+
+    def __init__(self, *, pinned_ips: dict[str, str] | None = None) -> None:
+        super().__init__(context=ssl.create_default_context())
+        self._pinned_ips = pinned_ips if pinned_ips is not None else {}
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        pinned_ip = self._pinned_ips.pop(req.full_url, None)
+        if pinned_ip is None:
+            _, pinned_ip = _resolve_and_validate_https_url(req.full_url, label="HTTPS request")
+
+        def _conn_factory(host: str, **kwargs: Any) -> _PinnedHTTPSConnection:
+            return _PinnedHTTPSConnection(host, pinned_ip=pinned_ip, **kwargs)
+
+        return self.do_open(_conn_factory, req, context=self._context)
 
 
 class _SafeHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Validate every HTTP redirect target stays on https:// and avoids loopback/private/link-local hosts."""
+    """Validate every HTTP redirect target stays on https:// and pin its resolved public IP."""
+
+    def __init__(self, *, pinned_ips: dict[str, str] | None = None) -> None:
+        super().__init__()
+        self._pinned_ips = pinned_ips if pinned_ips is not None else {}
 
     def redirect_request(
         self,
@@ -76,8 +182,9 @@ class _SafeHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
         newurl: str,
     ) -> urllib.request.Request | None:
         resolved = urllib.parse.urljoin(req.full_url, newurl)
-        _validate_https_url(resolved, label="Redirect URL")
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
+        clean_url, pinned_ip = _resolve_and_validate_https_url(resolved, label="Redirect URL")
+        self._pinned_ips[clean_url] = pinned_ip
+        return super().redirect_request(req, fp, code, msg, headers, clean_url)
 
 
 def _options_path(paths: FoundryPaths) -> Path:
@@ -487,29 +594,70 @@ def list_systems(paths: FoundryPaths | None = None) -> list[SystemInfo]:
 
 
 def _open_url(req: urllib.request.Request, *, timeout: int = HTTP_TIMEOUT_SECONDS) -> Any:
-    opener = urllib.request.build_opener(_SafeHTTPSRedirectHandler())
+    pinned_ips: dict[str, str] = {}
+    initial_pinned = getattr(req, "_foundryctl_pinned_ip", None)
+    if isinstance(initial_pinned, str) and initial_pinned:
+        pinned_ips[req.full_url] = initial_pinned
+    opener = urllib.request.build_opener(
+        _RejectHTTPHandler(),
+        _PinnedHTTPSHandler(pinned_ips=pinned_ips),
+        _SafeHTTPSRedirectHandler(pinned_ips=pinned_ips),
+    )
     return opener.open(req, timeout=timeout)
 
 
-def _download_bytes(url: str, *, max_bytes: int, label: str) -> bytes:
-    validated_url = _validate_https_url(url, label=label)
+def _download_to_file(url: str, dest_path: Path, *, max_bytes: int, label: str) -> int:
+    """Stream an HTTPS download directly to *dest_path* on disk while enforcing *max_bytes*."""
+    validated_url, pinned_ip = _resolve_and_validate_https_url(url, label=label)
     req = urllib.request.Request(validated_url, headers={"User-Agent": "foundryctl/0.1"})
+    setattr(req, "_foundryctl_pinned_ip", pinned_ip)
     try:
         with _open_url(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
             final_url = getattr(resp, "geturl", lambda: validated_url)()
-            if isinstance(final_url, str) and final_url:
+            if isinstance(final_url, str) and final_url and final_url != validated_url:
                 _validate_https_url(final_url, label=f"{label} final URL")
-            chunks: list[bytes] = []
             total = 0
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise DataError(f"{label} exceeds maximum allowed size of {max_bytes} bytes.")
-                chunks.append(chunk)
-            return b"".join(chunks)
+            with dest_path.open("wb") as out:
+                while True:
+                    chunk = resp.read(ZIP_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise DataError(f"{label} exceeds maximum allowed size of {max_bytes} bytes.")
+                    out.write(chunk)
+            return total
+    except DataError:
+        dest_path.unlink(missing_ok=True)
+        raise
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+        dest_path.unlink(missing_ok=True)
+        raise DataError(f"Failed downloading {label} from {validated_url}: {exc}") from exc
+
+
+def _download_bytes(url: str, *, max_bytes: int, label: str) -> bytes:
+    """Stream an HTTPS download via SpooledTemporaryFile enforcing *max_bytes* without unbounded RAM buffering."""
+    validated_url, pinned_ip = _resolve_and_validate_https_url(url, label=label)
+    req = urllib.request.Request(validated_url, headers={"User-Agent": "foundryctl/0.1"})
+    setattr(req, "_foundryctl_pinned_ip", pinned_ip)
+    try:
+        with _open_url(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+            final_url = getattr(resp, "geturl", lambda: validated_url)()
+            if isinstance(final_url, str) and final_url and final_url != validated_url:
+                _validate_https_url(final_url, label=f"{label} final URL")
+            spool_cap = min(max_bytes, 1024 * 1024)
+            with tempfile.SpooledTemporaryFile(max_size=spool_cap) as spooled:
+                total = 0
+                while True:
+                    chunk = resp.read(ZIP_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise DataError(f"{label} exceeds maximum allowed size of {max_bytes} bytes.")
+                    spooled.write(chunk)
+                spooled.seek(0)
+                return spooled.read()
     except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         raise DataError(f"Failed downloading {label} from {validated_url}: {exc}") from exc
 
@@ -611,6 +759,181 @@ def _fetch_remote_manifest(manifest_url: str, kind: Literal["module", "system"])
     return manifest, pkg_id
 
 
+def _parse_version_parts(version_str: str | None) -> tuple[int, ...] | None:
+    """Parse a Foundry-style dotted numeric version (e.g. '13', '13.342', 'v4.2.1') into int parts."""
+    if not version_str:
+        return None
+    cleaned = version_str.strip().lstrip("vV")
+    if not cleaned:
+        return None
+    # Strip pre-release/build suffix for major/minor compatibility comparison
+    base = re.split(r"[-+]", cleaned, maxsplit=1)[0]
+    raw_parts = base.split(".")
+    parts: list[int] = []
+    for part in raw_parts:
+        if not (part.isascii() and part.isdigit()):
+            return None
+        parts.append(int(part))
+    return tuple(parts) if parts else None
+
+
+def _compare_version_min(current: tuple[int, ...], minimum: tuple[int, ...]) -> bool:
+    """Return True if *current* >= *minimum* (zero-padded)."""
+    width = max(len(current), len(minimum))
+    cur_pad = current + (0,) * (width - len(current))
+    min_pad = minimum + (0,) * (width - len(minimum))
+    return cur_pad >= min_pad
+
+
+def _compare_version_max(current: tuple[int, ...], maximum: tuple[int, ...]) -> bool:
+    """Return True if *current* <= *maximum* at *maximum*'s precision (e.g. '13.342' <= '13')."""
+    if len(current) < len(maximum):
+        cur_pad = current + (0,) * (len(maximum) - len(current))
+    else:
+        cur_pad = current[: len(maximum)]
+    return cur_pad <= maximum
+
+
+def extract_manifest_compatibility(manifest: dict[str, Any]) -> dict[str, str | None]:
+    """Extract normalized Foundry compatibility bounds (minimum, verified, maximum) from a manifest."""
+    compat = manifest.get("compatibility") if isinstance(manifest.get("compatibility"), dict) else {}
+    raw_min = compat.get("minimum") if compat.get("minimum") is not None else manifest.get("minimumCoreVersion")
+    raw_ver = compat.get("verified") if compat.get("verified") is not None else manifest.get("compatibleCoreVersion")
+    raw_max = compat.get("maximum")
+    return {
+        "minimum": str(raw_min).strip() if raw_min is not None and str(raw_min).strip() else None,
+        "verified": str(raw_ver).strip() if raw_ver is not None and str(raw_ver).strip() else None,
+        "maximum": str(raw_max).strip() if raw_max is not None and str(raw_max).strip() else None,
+    }
+
+
+def extract_manifest_relationships(manifest: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Extract normalized Foundry relationships (systems, requires) from a manifest."""
+    rel = manifest.get("relationships") if isinstance(manifest.get("relationships"), dict) else {}
+
+    def _normalize_entries(raw: Any) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if not isinstance(raw, list):
+            return out
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                out.append({"id": item.strip(), "type": None, "compatibility": None})
+            elif isinstance(item, dict):
+                entry_id = str(item.get("id") or item.get("name") or "").strip()
+                if not entry_id:
+                    continue
+                entry_compat = (
+                    extract_manifest_compatibility({"compatibility": item.get("compatibility")})
+                    if isinstance(item.get("compatibility"), dict)
+                    else None
+                )
+                entry_type = str(item["type"]).strip() if item.get("type") else None
+                out.append({"id": entry_id, "type": entry_type, "compatibility": entry_compat})
+        return out
+
+    systems = _normalize_entries(rel.get("systems"))
+    if not systems and manifest.get("system"):
+        legacy_sys = manifest.get("system")
+        if isinstance(legacy_sys, str) and legacy_sys.strip():
+            systems = [{"id": legacy_sys.strip(), "type": "system", "compatibility": None}]
+        elif isinstance(legacy_sys, list):
+            systems = _normalize_entries(legacy_sys)
+
+    requires = _normalize_entries(rel.get("requires"))
+    return {"systems": systems, "requires": requires}
+
+
+def _normalize_installed_systems(
+    installed_systems: dict[str, str | None] | list[SystemInfo] | set[str] | list[str] | None,
+) -> dict[str, str | None] | None:
+    if installed_systems is None:
+        return None
+    if isinstance(installed_systems, dict):
+        return {str(k): (str(v).strip() if v else None) for k, v in installed_systems.items()}
+    out: dict[str, str | None] = {}
+    for item in installed_systems:
+        if isinstance(item, SystemInfo):
+            out[item.id] = item.version.strip() if item.version else None
+        elif isinstance(item, str) and item.strip():
+            out[item.strip()] = None
+    return out
+
+
+def check_manifest_compatibility(
+    manifest: dict[str, Any],
+    core_version: str | None = None,
+    installed_systems: dict[str, str | None] | list[SystemInfo] | set[str] | list[str] | None = None,
+) -> tuple[bool, str | None]:
+    """Check whether *manifest* is compatible with *core_version* and *installed_systems*."""
+    compat = extract_manifest_compatibility(manifest)
+    core_parts = _parse_version_parts(core_version)
+    if core_parts is not None:
+        min_str = compat["minimum"]
+        min_parts = _parse_version_parts(min_str)
+        if min_parts is not None and not _compare_version_min(core_parts, min_parts):
+            return False, f"Requires FoundryVTT >= {min_str} (current: {core_version})"
+
+        max_str = compat["maximum"]
+        max_parts = _parse_version_parts(max_str)
+        if max_parts is not None and not _compare_version_max(core_parts, max_parts):
+            return False, f"Supports FoundryVTT <= {max_str} (current: {core_version})"
+
+    sys_map = _normalize_installed_systems(installed_systems)
+    if sys_map is not None:
+        relationships = extract_manifest_relationships(manifest)
+        rel_systems = relationships["systems"]
+        if rel_systems:
+            matching = [entry for entry in rel_systems if entry["id"] in sys_map]
+            if not matching:
+                needed = ", ".join(entry["id"] for entry in rel_systems)
+                return False, f"Requires game system {needed} (not installed)"
+            # Verify version constraints on matching installed system(s)
+            sys_reasons: list[str] = []
+            any_sys_ok = False
+            for entry in matching:
+                sys_id = entry["id"]
+                inst_ver = sys_map.get(sys_id)
+                inst_parts = _parse_version_parts(inst_ver)
+                entry_compat = entry.get("compatibility")
+                if inst_parts is None or not isinstance(entry_compat, dict):
+                    any_sys_ok = True
+                    break
+                s_min = entry_compat.get("minimum")
+                s_min_parts = _parse_version_parts(s_min)
+                if s_min_parts is not None and not _compare_version_min(inst_parts, s_min_parts):
+                    sys_reasons.append(f"Requires system {sys_id} >= {s_min} (installed: {inst_ver})")
+                    continue
+                s_max = entry_compat.get("maximum")
+                s_max_parts = _parse_version_parts(s_max)
+                if s_max_parts is not None and not _compare_version_max(inst_parts, s_max_parts):
+                    sys_reasons.append(f"Supports system {sys_id} <= {s_max} (installed: {inst_ver})")
+                    continue
+                any_sys_ok = True
+                break
+            if not any_sys_ok and sys_reasons:
+                return False, "; ".join(sys_reasons)
+
+        for req in relationships["requires"]:
+            if req.get("type") == "system":
+                req_id = req["id"]
+                if req_id not in sys_map:
+                    return False, f"Requires game system {req_id} (not installed)"
+                inst_ver = sys_map.get(req_id)
+                inst_parts = _parse_version_parts(inst_ver)
+                req_compat = req.get("compatibility")
+                if inst_parts is not None and isinstance(req_compat, dict):
+                    r_min = req_compat.get("minimum")
+                    r_min_parts = _parse_version_parts(r_min)
+                    if r_min_parts is not None and not _compare_version_min(inst_parts, r_min_parts):
+                        return False, f"Requires system {req_id} >= {r_min} (installed: {inst_ver})"
+                    r_max = req_compat.get("maximum")
+                    r_max_parts = _parse_version_parts(r_max)
+                    if r_max_parts is not None and not _compare_version_max(inst_parts, r_max_parts):
+                        return False, f"Supports system {req_id} <= {r_max} (installed: {inst_ver})"
+
+    return True, None
+
+
 def _is_newer_version(current_version: str | None, latest_version: str | None) -> bool:
     """Return True iff *latest_version* is strictly newer than *current_version* (no silent downgrades)."""
     if latest_version is None:
@@ -674,42 +997,48 @@ def install_package(
     if not isinstance(download_url, str) or not download_url.strip():
         raise DataError(f"{kind} manifest for {pkg_id!r} does not specify a `download` URL.")
 
-    zip_bytes = _download_bytes(download_url, max_bytes=MAX_ZIP_BYTES, label=f"{kind} archive")
+    fd, dl_tmp_name = tempfile.mkstemp(prefix=f".download-{pkg_id}-", suffix=".zip", dir=str(parent_dir))
+    os.close(fd)
+    dl_zip_path = Path(dl_tmp_name)
+    try:
+        _download_to_file(download_url, dl_zip_path, max_bytes=MAX_ZIP_BYTES, label=f"{kind} archive")
 
-    with stack_lock(p):
-        with tempfile.TemporaryDirectory(prefix=f".install-{pkg_id}-", dir=str(parent_dir)) as tmp_dir_str:
-            tmp_dir = Path(tmp_dir_str)
-            zip_path = tmp_dir / "package.zip"
-            zip_path.write_bytes(zip_bytes)
-            staging_dir = tmp_dir / "extracted"
-            try:
-                extracted_count = validate_and_extract_zip(zip_path, staging_dir, manifest_filename=manifest_filename)
-            except zipfile.BadZipFile as exc:
-                raise DataError(f"Downloaded {kind} archive is not a valid zip file: {exc}") from exc
+        with stack_lock(p):
+            with tempfile.TemporaryDirectory(prefix=f".install-{pkg_id}-", dir=str(parent_dir)) as tmp_dir_str:
+                tmp_dir = Path(tmp_dir_str)
+                staging_dir = tmp_dir / "extracted"
+                try:
+                    extracted_count = validate_and_extract_zip(
+                        dl_zip_path, staging_dir, manifest_filename=manifest_filename
+                    )
+                except zipfile.BadZipFile as exc:
+                    raise DataError(f"Downloaded {kind} archive is not a valid zip file: {exc}") from exc
 
-            extracted_manifest_path = staging_dir / manifest_filename
-            if extracted_manifest_path.exists():
-                _validate_extracted_manifest(extracted_manifest_path, kind, pkg_id)
-            else:
-                # Ensure manifest is present even if zip omitted it
-                atomic_write_json(extracted_manifest_path, manifest, mode=0o644)
+                extracted_manifest_path = staging_dir / manifest_filename
+                if extracted_manifest_path.exists():
+                    _validate_extracted_manifest(extracted_manifest_path, kind, pkg_id)
+                else:
+                    # Ensure manifest is present even if zip omitted it
+                    atomic_write_json(extracted_manifest_path, manifest, mode=0o644)
 
-            final_dir = parent_dir / pkg_id
-            backup_old: Path | None = None
-            if final_dir.exists():
-                backup_old = parent_dir / f".old-{pkg_id}-{os.getpid()}"
-                if backup_old.exists():
-                    shutil.rmtree(backup_old)
-                os.replace(final_dir, backup_old)
-            try:
-                os.replace(staging_dir, final_dir)
-            except BaseException:
-                if backup_old and backup_old.exists() and not final_dir.exists():
-                    os.replace(backup_old, final_dir)
-                raise
-            finally:
-                if backup_old and backup_old.exists():
-                    shutil.rmtree(backup_old, ignore_errors=True)
+                final_dir = parent_dir / pkg_id
+                backup_old: Path | None = None
+                if final_dir.exists():
+                    backup_old = parent_dir / f".old-{pkg_id}-{os.getpid()}"
+                    if backup_old.exists():
+                        shutil.rmtree(backup_old)
+                    os.replace(final_dir, backup_old)
+                try:
+                    os.replace(staging_dir, final_dir)
+                except BaseException:
+                    if backup_old and backup_old.exists() and not final_dir.exists():
+                        os.replace(backup_old, final_dir)
+                    raise
+                finally:
+                    if backup_old and backup_old.exists():
+                        shutil.rmtree(backup_old, ignore_errors=True)
+    finally:
+        dl_zip_path.unlink(missing_ok=True)
 
     return {
         "kind": kind,
@@ -729,6 +1058,9 @@ def update_packages(
     check_only: bool = False,
     no_backup: bool = False,
     force: bool = False,
+    core_version: str | None = None,
+    installed_systems: dict[str, str | None] | list[SystemInfo] | set[str] | list[str] | None = None,
+    server_running: bool = False,
     cfg: AppConfig | None = None,
     paths: FoundryPaths | None = None,
 ) -> dict[str, Any]:
@@ -761,6 +1093,12 @@ def update_packages(
     else:
         targets = installed_list
 
+    warnings: list[str] = []
+    if server_running:
+        warnings.append(
+            "FoundryVTT server is currently running; restart the server after updating packages for changes to take effect."
+        )
+
     results: list[dict[str, Any]] = []
     pending_updates: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
     available_count = 0
@@ -775,6 +1113,8 @@ def update_packages(
                     "current_version": pkg.version,
                     "latest_version": None,
                     "manifest": None,
+                    "compatibility": None,
+                    "compatible": True,
                     "error": "no_manifest_url",
                 }
             )
@@ -796,6 +1136,8 @@ def update_packages(
                     "current_version": pkg.version,
                     "latest_version": None,
                     "manifest": pkg.manifest,
+                    "compatibility": None,
+                    "compatible": None,
                     "error": str(exc),
                 }
             )
@@ -806,17 +1148,46 @@ def update_packages(
         current_version = pkg.version.strip() if pkg.version else None
         has_newer = _is_newer_version(current_version, latest_version)
 
+        compat_info = extract_manifest_compatibility(remote_manifest)
+        relationships = extract_manifest_relationships(remote_manifest)
+        is_compatible, compat_reason = check_manifest_compatibility(
+            remote_manifest,
+            core_version=core_version,
+            installed_systems=installed_systems if kind == "module" else None,
+        )
+
+        if not is_compatible and not force:
+            entry: dict[str, Any] = {
+                "id": pkg.id,
+                "status": "incompatible",
+                "current_version": current_version,
+                "latest_version": latest_version,
+                "manifest": pkg.manifest,
+                "compatibility": compat_info,
+                "relationships": relationships,
+                "compatible": False,
+                "error": compat_reason,
+            }
+            results.append(entry)
+            continue
+
+        if not is_compatible and force:
+            warnings.append(f"Forcing update of incompatible {kind} {pkg.id!r}: {compat_reason}")
+
         if has_newer:
             available_count += 1
 
         needs_apply = has_newer or force
-        entry: dict[str, Any] = {
+        entry = {
             "id": pkg.id,
             "status": "update_available" if has_newer else "up_to_date",
             "current_version": current_version,
             "latest_version": latest_version,
             "manifest": pkg.manifest,
-            "error": None,
+            "compatibility": compat_info,
+            "relationships": relationships,
+            "compatible": is_compatible,
+            "error": compat_reason if not is_compatible else None,
         }
         results.append(entry)
 
@@ -847,6 +1218,7 @@ def update_packages(
                     entry["error"] = str(exc)
 
     error_count = sum(1 for item in results if item["status"] == "error")
+    incompatible_count = sum(1 for item in results if item["status"] == "incompatible")
     return {
         "ok": error_count == 0,
         "kind": kind,
@@ -855,7 +1227,9 @@ def update_packages(
         "results": results,
         "updated_count": updated_count,
         "available_count": available_count,
+        "incompatible_count": incompatible_count,
         "error_count": error_count,
+        "warnings": warnings,
     }
 
 

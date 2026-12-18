@@ -10,9 +10,30 @@ GenericName[da]=FoundryVTT Operatør
 Comment=Open the FoundryVTT Gemini operator and server controller
 Comment[pt_BR]=Abrir o operador Gemini e controlador do servidor FoundryVTT
 Comment[da]=Åbn FoundryVTT Gemini-operatør og serverstyring
-Exec=foundryctl agent open
+Exec=foundryctl agent open --notify-on-error
 Icon=foundryctl
 Terminal=false
-Categories=Game;Utility;
+Categories=Game;
 Keywords=FoundryVTT;VTT;DnD;RPG;Server;Podman;Cloudflare;
 StartupNotify=false
+Actions=start;stop;open-local;status;
+
+[Desktop Action start]
+Name=Start Server
+Name[pt_BR]=Iniciar Servidor
+Exec=foundryctl start
+
+[Desktop Action stop]
+Name=Stop Server
+Name[pt_BR]=Parar Servidor
+Exec=foundryctl stop
+
+[Desktop Action open-local]
+Name=Open Local Foundry
+Name[pt_BR]=Abrir Foundry Local
+Exec=xdg-open http://127.0.0.1:30000
+
+[Desktop Action status]
+Name=Server Status
+Name[pt_BR]=Status do Servidor
+Exec=foundryctl status --notify

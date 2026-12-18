@@ -8,10 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from foundryctl.config import get_config_value, load_config, save_config, set_config_value, validate_config
+from foundryctl.config import dump_toml, get_config_value, load_config, save_config, set_config_value, validate_config
 from foundryctl.errors import ConfigError, SecretError
 from foundryctl.models import AppConfig
-from foundryctl.paths import FoundryPaths
+from foundryctl.paths import FoundryPaths, atomic_write_json, atomic_write_text
 from foundryctl.secrets import (
     get_secrets_status,
     load_secrets,
@@ -67,11 +67,45 @@ def test_config_rejects_invalid_keys_and_values(isolated_xdg: FoundryPaths) -> N
     with pytest.raises(ConfigError):
         set_config_value("agent.model", "--dangerously-skip-permissions", isolated_xdg)
 
+    # Phase 1: strict image, hostname, and resource-limit validation
+    valid_digest = "a" * 64
+    set_config_value("server.image", f"ghcr.io/org/foundryvtt:12.331@sha256:{valid_digest}", isolated_xdg)
+    assert load_config(isolated_xdg).server.image.endswith(f"@sha256:{valid_digest}")
+    for bad_img in (
+        "-privileged",
+        "docker.io/felddy/foundryvtt:bad tag",
+        "docker.io/felddy/foundryvtt:tag;rm -rf /",
+        "docker.io/felddy/foundryvtt:🎲-release",
+        "docker.io/felddy/foundryvtt@sha256:short",
+    ):
+        with pytest.raises(ConfigError):
+            set_config_value("server.image", bad_img, isolated_xdg)
+        with pytest.raises(ConfigError):
+            set_config_value("tunnel.image", bad_img, isolated_xdg)
+
+    for bad_host in ("-bad.example.com", "bad host.com", "vtt.example.com/path", "vtt;id.example.com", "localhost"):
+        with pytest.raises(ConfigError):
+            set_config_value("tunnel.hostname", bad_host, isolated_xdg)
+
+    with pytest.raises(ConfigError):
+        set_config_value("server.memory_limit", "-512m", isolated_xdg)
+    with pytest.raises(ConfigError):
+        set_config_value("server.log_max_size", "0m", isolated_xdg)
+    with pytest.raises(ConfigError):
+        set_config_value("backup.compression", "lz4", isolated_xdg)
+
+    set_config_value("backup.compression", "zstd", isolated_xdg)
+    set_config_value("backup.protected_labels", "pre-upgrade, milestone-1", isolated_xdg)
+    reloaded_bk = load_config(isolated_xdg)
+    assert reloaded_bk.backup.compression == "zstd"
+    assert reloaded_bk.backup.protected_labels == ["pre-upgrade", "milestone-1"]
+
     # m6: non-BMP Unicode round-trips cleanly in TOML (no invalid \uD8xx UTF-16 surrogates)
-    set_config_value("server.image", "docker.io/felddy/foundryvtt:🎲-release", isolated_xdg)
-    raw_toml = isolated_xdg.config_file.read_text(encoding="utf-8")
-    assert "\\ud8" not in raw_toml.lower()
-    assert load_config(isolated_xdg).server.image == "docker.io/felddy/foundryvtt:🎲-release"
+    import tomllib
+
+    unicode_toml = dump_toml({"meta": {"note": "campaign-🎲-barovia"}})
+    assert "\\ud8" not in unicode_toml.lower()
+    assert tomllib.loads(unicode_toml)["meta"]["note"] == "campaign-🎲-barovia"
 
     # Corrupt TOML fails cleanly
     save_config(AppConfig(), isolated_xdg)
@@ -154,3 +188,31 @@ def test_secrets_validation_and_redaction(isolated_xdg: FoundryPaths) -> None:
     scrubbed_nested = redact_data(nested, secrets)
     assert scrubbed_nested["logs"] == ["pw=[REDACTED]", "user=dm"]
     assert scrubbed_nested["token"] == "[REDACTED]"
+
+    # FOUNDRY_LICENSE_KEY is allowed and redacted
+    set_secret("FOUNDRY_LICENSE_KEY", "LIC-1234-ABCD", isolated_xdg)
+    assert load_secrets(isolated_xdg)["FOUNDRY_LICENSE_KEY"] == "LIC-1234-ABCD"
+    assert redact("key=LIC-1234-ABCD", load_secrets(isolated_xdg)) == "key=[REDACTED]"
+
+
+def test_xdg_dirs_0700_and_atomic_write_0600_default(isolated_xdg: FoundryPaths, tmp_path: Path) -> None:
+    isolated_xdg.ensure_dirs()
+    for private_dir in (
+        isolated_xdg.config_dir,
+        isolated_xdg.data_root,
+        isolated_xdg.state_dir,
+        isolated_xdg.backups_dir,
+        isolated_xdg.runtime_dir,
+    ):
+        assert stat.S_IMODE(os.stat(private_dir).st_mode) == 0o700
+
+    txt_file = tmp_path / "default_mode.txt"
+    json_file = tmp_path / "default_mode.json"
+    pub_file = tmp_path / "explicit_644.txt"
+    atomic_write_text(txt_file, "hello\n")
+    atomic_write_json(json_file, {"ok": True})
+    atomic_write_text(pub_file, "public\n", mode=0o644)
+
+    assert stat.S_IMODE(os.stat(txt_file).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(json_file).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(pub_file).st_mode) == 0o644

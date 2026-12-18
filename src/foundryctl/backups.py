@@ -1,4 +1,4 @@
-"""Timestamped tar.gz backup creation, retention pruning, and validated restore."""
+"""Timestamped tar.gz / tar.zst backup creation, retention pruning, and atomic validated restore."""
 
 from __future__ import annotations
 
@@ -6,20 +6,26 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import tarfile
 import tempfile
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 from foundryctl.errors import BackupError
-from foundryctl.models import AppConfig, BackupMeta, BackupsSummary
-from foundryctl.paths import FoundryPaths, atomic_write_json, get_paths, utc_now_iso
+from foundryctl.models import AppConfig, BackupMeta, BackupRecord, BackupsSummary
+from foundryctl.paths import FoundryPaths, atomic_write_json, get_paths, stack_lock, utc_now_iso
+from foundryctl.podman import get_image_digests, get_server_status, start_stack, stop_stack
 
 EXCLUDED_TOP_LEVEL = frozenset({"container_cache", "Logs"})
 SAFE_LABEL_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
-SAFE_ARCHIVE_FILENAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*\.tar\.gz$")
+SAFE_ARCHIVE_FILENAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*\.tar\.(?:gz|zst)$")
+FREE_SPACE_MARGIN_BYTES = 128 * 1024 * 1024  # 128 MiB
+MAX_TAR_UNCOMPRESSED_BYTES = 20 * 1024 * 1024 * 1024  # 20 GiB
+MAX_TAR_MEMBER_COUNT = 200_000
 
 
 def _sha256_file(path: Path) -> str:
@@ -34,7 +40,24 @@ def _sanitize_label(label: str | None) -> str | None:
     if not label:
         return None
     cleaned = SAFE_LABEL_RE.sub("-", label.strip()).strip("-").lower()
-    return cleaned[:40] or None
+    return cleaned[:40].strip("-") or None
+
+
+def _tar_write_mode(compression: str) -> tuple[str, str]:
+    normalized = compression.strip().lower()
+    if normalized == "gzip":
+        return "w:gz", ".tar.gz"
+    if normalized == "zstd":
+        return "w:zst", ".tar.zst"
+    raise BackupError(f"Unsupported backup compression {compression!r}. Use 'gzip' or 'zstd'.")
+
+
+def _tar_read_mode(archive_path: Path) -> str:
+    if archive_path.name.endswith(".tar.zst"):
+        return "r:zst"
+    if archive_path.name.endswith(".tar.gz"):
+        return "r:gz"
+    raise BackupError(f"Unsupported backup archive extension: {archive_path.name!r}")
 
 
 def _validate_meta_filename(filename: str, backups_dir: Path) -> Path:
@@ -65,13 +88,45 @@ def _detect_foundry_version(data_dir: Path) -> str | None:
     return None
 
 
+def _estimate_data_size(data_dir: Path) -> int:
+    """Estimate total regular-file bytes under data_dir excluding container_cache, Logs, dot-entries, and symlinks."""
+    if not data_dir.exists():
+        return 0
+    total = 0
+    for entry in data_dir.iterdir():
+        if entry.name in EXCLUDED_TOP_LEVEL or entry.name.startswith(".") or entry.is_symlink():
+            continue
+        if entry.is_file():
+            try:
+                total += entry.lstat().st_size
+            except OSError:
+                pass
+        elif entry.is_dir():
+            for root, dirs, files in os.walk(entry, followlinks=False):
+                # Do not walk into symlinked subdirectories
+                dirs[:] = [d for d in dirs if not Path(root, d).is_symlink()]
+                for fname in files:
+                    fpath = Path(root, fname)
+                    if fpath.is_symlink():
+                        continue
+                    try:
+                        total += fpath.lstat().st_size
+                    except OSError:
+                        pass
+    return total
+
+
 def _generate_backup_id(backups_dir: Path, label: str | None) -> str:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     slug = _sanitize_label(label)
     base_id = f"{stamp}-{slug}" if slug else stamp
     candidate = base_id
     counter = 1
-    while (backups_dir / f"{candidate}.tar.gz").exists() or (backups_dir / f"{candidate}.json").exists():
+    while (
+        (backups_dir / f"{candidate}.tar.gz").exists()
+        or (backups_dir / f"{candidate}.tar.zst").exists()
+        or (backups_dir / f"{candidate}.json").exists()
+    ):
         candidate = f"{base_id}-{counter}"
         counter += 1
     return candidate
@@ -86,7 +141,7 @@ def list_backups(paths: FoundryPaths | None = None) -> list[BackupMeta]:
     for meta_file in p.backups_dir.glob("*.json"):
         try:
             raw = json.loads(meta_file.read_text(encoding="utf-8"))
-            meta = BackupMeta.model_validate(raw)
+            meta = BackupRecord.model_validate(raw)
             archive_path = _validate_meta_filename(meta.filename, p.backups_dir)
         except Exception:
             continue
@@ -109,13 +164,39 @@ def get_backups_summary(paths: FoundryPaths | None = None) -> BackupsSummary:
     )
 
 
-def prune_backups(retain: int, paths: FoundryPaths | None = None) -> list[str]:
-    """Delete backups beyond *retain* newest entries. Returns removed backup IDs."""
+def _is_backup_protected(meta: BackupMeta, protected_labels: set[str]) -> bool:
+    if meta.pinned:
+        return True
+    if not meta.label or not protected_labels:
+        return False
+    if meta.label in protected_labels:
+        return True
+    sanitized = _sanitize_label(meta.label)
+    return bool(sanitized and sanitized in protected_labels)
+
+
+def prune_backups(
+    retain: int,
+    paths: FoundryPaths | None = None,
+    *,
+    protected_labels: list[str] | set[str] | None = None,
+) -> list[str]:
+    """Delete unprotected backups beyond *retain* newest unprotected entries. Returns removed backup IDs."""
     p = paths or get_paths()
     if retain < 1:
         return []
+
+    protected_set: set[str] = set()
+    for lbl in protected_labels or ():
+        if lbl:
+            protected_set.add(lbl.strip())
+            sanitized = _sanitize_label(lbl)
+            if sanitized:
+                protected_set.add(sanitized)
+
     backups = list_backups(p)
-    to_remove = backups[retain:]
+    unprotected = [meta for meta in backups if not _is_backup_protected(meta, protected_set)]
+    to_remove = unprotected[retain:]
     removed_ids: list[str] = []
     for meta in to_remove:
         try:
@@ -142,55 +223,185 @@ def create_backup(
     label: str | None = None,
     foundry_version: str | None = None,
     prune: bool = True,
+    quiesce: bool = False,
+    pin: bool = False,
+    compression: Literal["gzip", "zstd"] | None = None,
+    warnings: list[str] | None = None,
+    _lock_held: bool = False,
 ) -> tuple[BackupMeta, list[str]]:
-    """Create a timestamped tar.gz backup of FoundryVTT data and optionally prune old backups."""
+    """Create a timestamped tar.gz or tar.zst backup of FoundryVTT data and optionally prune old backups."""
     p = paths or get_paths()
     p.ensure_dirs()
-    backup_id = _generate_backup_id(p.backups_dir, label)
-    filename = f"{backup_id}.tar.gz"
-    archive_path = p.backups_dir / filename
-    meta_path = p.backups_dir / f"{backup_id}.json"
 
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=str(p.backups_dir))
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        with tarfile.open(tmp_path, mode="w:gz") as tar:
-            if p.data_dir.exists():
-                for entry in sorted(p.data_dir.iterdir()):
-                    if entry.name in EXCLUDED_TOP_LEVEL or entry.name.startswith("."):
-                        continue
-                    tar.add(entry, arcname=entry.name, recursive=True)
-        os.replace(tmp_path, archive_path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    chosen_compression = compression or (cfg.backup.compression if cfg is not None else "gzip")
+    write_mode, archive_ext = _tar_write_mode(chosen_compression)
 
-    size_bytes = archive_path.stat().st_size
-    sha256 = _sha256_file(archive_path)
-    version = foundry_version or _detect_foundry_version(p.data_dir)
-    meta = BackupMeta(
-        id=backup_id,
-        created_at=utc_now_iso(),
-        label=_sanitize_label(label),
-        filename=filename,
-        size_bytes=size_bytes,
-        sha256=sha256,
-        foundry_version=version,
-    )
-    atomic_write_json(meta_path, meta.model_dump(), mode=0o644)
+    lock_cm = nullcontext() if _lock_held else stack_lock(p)
+    backup_warnings: list[str] = []
 
-    pruned: list[str] = []
-    if prune and cfg is not None:
-        pruned = prune_backups(cfg.backup.retain, p)
-    return meta, pruned
+    with lock_cm:
+        # Preflight free-space check before stopping anything or allocating temp archives
+        estimated_bytes = _estimate_data_size(p.data_dir)
+        required_bytes = estimated_bytes + FREE_SPACE_MARGIN_BYTES
+        free_bytes = shutil.disk_usage(p.backups_dir).free
+        if free_bytes < required_bytes:
+            raise BackupError(
+                f"Insufficient free disk space in {p.backups_dir}: "
+                f"{free_bytes} bytes free, need at least {required_bytes} bytes "
+                f"(estimated data {estimated_bytes} bytes + 128 MiB safety margin)."
+            )
+
+        server_was_running = False
+        if cfg is not None:
+            srv_state = get_server_status(cfg, probe_health=False).state
+            server_was_running = srv_state in {"running", "starting"}
+
+        if server_was_running and not quiesce:
+            backup_warnings.append(
+                "Taking a hot backup while FoundryVTT is running; LevelDB databases may be inconsistent. "
+                "Pass --quiesce for a consistent stop-snapshot-restart backup."
+            )
+
+        quiesced = False
+        paused_watchdog = False
+        if server_was_running and quiesce and cfg is not None:
+            from foundryctl.watchdog import load_watchdog_state, set_desired_state
+
+            if load_watchdog_state(p).desired_state == "running":
+                set_desired_state("stopped", p)
+                paused_watchdog = True
+            try:
+                stop_stack(cfg, p)
+                quiesced = True
+            except BaseException:
+                if paused_watchdog:
+                    set_desired_state("running", p)
+                raise
+
+        skipped_symlinks = 0
+        primary_exc: BaseException | None = None
+        try:
+            backup_id = _generate_backup_id(p.backups_dir, label)
+            filename = f"{backup_id}{archive_ext}"
+            archive_path = p.backups_dir / filename
+            meta_path = p.backups_dir / f"{backup_id}.json"
+
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=str(p.backups_dir))
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+
+            def _filter_member(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+                nonlocal skipped_symlinks
+                if tarinfo.issym() or tarinfo.islnk():
+                    skipped_symlinks += 1
+                    return None
+                return tarinfo
+
+            try:
+                with tarfile.open(tmp_path, mode=write_mode) as tar:
+                    if p.data_dir.exists():
+                        for entry in sorted(p.data_dir.iterdir()):
+                            if entry.name in EXCLUDED_TOP_LEVEL or entry.name.startswith("."):
+                                continue
+                            if entry.is_symlink():
+                                skipped_symlinks += 1
+                                continue
+                            tar.add(entry, arcname=entry.name, recursive=True, filter=_filter_member)
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, archive_path)
+            except tarfile.CompressionError as exc:
+                tmp_path.unlink(missing_ok=True)
+                hint = " (zstd requires Python 3.14+ or use --compression gzip)" if chosen_compression == "zstd" else ""
+                raise BackupError(f"Compression error creating {chosen_compression} backup archive{hint}: {exc}") from exc
+            except (tarfile.TarError, OSError) as exc:
+                tmp_path.unlink(missing_ok=True)
+                raise BackupError(f"Failed creating {chosen_compression} backup archive: {exc}") from exc
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+        except BaseException as exc:
+            primary_exc = exc
+            raise
+        finally:
+            if quiesced and cfg is not None:
+                try:
+                    # Server was already running before quiesce; preserve running state cleanly
+                    start_stack(cfg, p, wait=False, allow_unprotected=True)
+                except Exception as restart_exc:
+                    from foundryctl.watchdog import _append_log
+
+                    _append_log(p, f"Post-quiesce server restart failed: {restart_exc}")
+                    backup_warnings.append(f"Failed restarting server after quiesced backup: {restart_exc}")
+                    if primary_exc is not None:
+                        pass
+            if paused_watchdog:
+                try:
+                    from foundryctl.watchdog import set_desired_state
+
+                    set_desired_state("running", p)
+                except Exception as wd_exc:
+                    from foundryctl.watchdog import _append_log
+
+                    _append_log(p, f"Failed restoring watchdog desired_state after quiesce: {wd_exc}")
+
+        if skipped_symlinks > 0:
+            backup_warnings.append(
+                f"Skipped {skipped_symlinks} symlink(s)/hardlink(s) while creating backup archive."
+            )
+
+        if warnings is not None:
+            warnings.extend(backup_warnings)
+
+        size_bytes = archive_path.stat().st_size
+        sha256 = _sha256_file(archive_path)
+        version = foundry_version or _detect_foundry_version(p.data_dir)
+        image_digests = get_image_digests(cfg) if cfg is not None else {}
+
+        meta = BackupMeta(
+            id=backup_id,
+            created_at=utc_now_iso(),
+            label=_sanitize_label(label),
+            filename=filename,
+            size_bytes=size_bytes,
+            sha256=sha256,
+            foundry_version=version,
+            pinned=pin,
+            compression=chosen_compression,
+            image_digests=image_digests,
+            warnings=list(backup_warnings),
+        )
+        atomic_write_json(meta_path, meta.model_dump(), mode=0o600)
+
+        pruned: list[str] = []
+        if prune and cfg is not None:
+            pruned = prune_backups(
+                cfg.backup.retain,
+                p,
+                protected_labels=cfg.backup.protected_labels,
+            )
+        return meta, pruned
 
 
-def validate_tar_members(tar: tarfile.TarFile, target_dir: Path) -> list[tarfile.TarInfo]:
-    """Strictly validate every tar member against traversal, symlinks/hardlinks, and special files."""
+def validate_tar_members(
+    tar: tarfile.TarFile,
+    target_dir: Path,
+    *,
+    max_uncompressed_bytes: int = MAX_TAR_UNCOMPRESSED_BYTES,
+    max_member_count: int = MAX_TAR_MEMBER_COUNT,
+) -> list[tarfile.TarInfo]:
+    """Lazily validate every tar member against traversal, symlinks/hardlinks, special files, and tar-bombs."""
     resolved_root = target_dir.resolve()
-    members = tar.getmembers()
-    for member in members:
+    members: list[tarfile.TarInfo] = []
+    member_count = 0
+    total_uncompressed = 0
+
+    for member in tar:
+        member_count += 1
+        if member_count > max_member_count:
+            raise BackupError(
+                f"Backup archive exceeds maximum allowed member count (>{max_member_count})."
+            )
+
         raw_name = member.name
         if not raw_name or "\x00" in raw_name:
             raise BackupError(f"Invalid archive entry name: {raw_name!r}")
@@ -219,6 +430,16 @@ def validate_tar_members(tar: tarfile.TarFile, target_dir: Path) -> list[tarfile
         if not (member.isfile() or member.isdir()):
             raise BackupError(f"Unsupported tar member type in backup archive: {raw_name!r}")
 
+        if member.size < 0:
+            raise BackupError(f"Invalid negative member size in backup archive: {raw_name!r}")
+        total_uncompressed += member.size
+        if total_uncompressed > max_uncompressed_bytes:
+            raise BackupError(
+                f"Backup archive cumulative uncompressed size exceeds maximum allowed limit "
+                f"({total_uncompressed} > {max_uncompressed_bytes} bytes)."
+            )
+        members.append(member)
+
     return members
 
 
@@ -227,8 +448,14 @@ def _resolve_backup(backup_id: str, paths: FoundryPaths) -> tuple[str, Path, Bac
     if not clean_id or "/" in clean_id or "\\" in clean_id or ".." in clean_id or not SAFE_ID_RE.match(clean_id):
         raise BackupError(f"Invalid backup identifier: {backup_id!r}")
 
+    explicit_ext: str | None = None
     if clean_id.endswith(".tar.gz"):
         clean_id = clean_id[: -len(".tar.gz")]
+        explicit_ext = ".tar.gz"
+    elif clean_id.endswith(".tar.zst"):
+        clean_id = clean_id[: -len(".tar.zst")]
+        explicit_ext = ".tar.zst"
+
     if not clean_id or not SAFE_ID_RE.match(clean_id):
         raise BackupError(f"Invalid backup identifier: {backup_id!r}")
 
@@ -238,19 +465,41 @@ def _resolve_backup(backup_id: str, paths: FoundryPaths) -> tuple[str, Path, Bac
     except ValueError as exc:
         raise BackupError(f"Invalid backup metadata path for {backup_id!r}") from exc
 
-    archive_path = _validate_meta_filename(f"{clean_id}.tar.gz", paths.backups_dir)
     meta: BackupMeta | None = None
+    archive_path: Path | None = None
 
     if meta_path.exists():
         try:
-            meta = BackupMeta.model_validate(json.loads(meta_path.read_text(encoding="utf-8")))
+            meta = BackupRecord.model_validate(json.loads(meta_path.read_text(encoding="utf-8")))
         except Exception as exc:
             raise BackupError(f"Corrupt backup metadata for {clean_id}: {exc}") from exc
         archive_path = _validate_meta_filename(meta.filename, paths.backups_dir)
+    else:
+        candidates = (
+            [f"{clean_id}{explicit_ext}"]
+            if explicit_ext is not None
+            else [f"{clean_id}.tar.gz", f"{clean_id}.tar.zst"]
+        )
+        for cand_name in candidates:
+            cand_path = _validate_meta_filename(cand_name, paths.backups_dir)
+            if cand_path.is_file():
+                archive_path = cand_path
+                break
+        if archive_path is None:
+            archive_path = _validate_meta_filename(candidates[0], paths.backups_dir)
 
     if not archive_path.is_file():
         raise BackupError(f"Backup {clean_id!r} not found in {paths.backups_dir}")
     return clean_id, archive_path, meta
+
+
+def get_backup_meta(backup_id: str, paths: FoundryPaths | None = None) -> BackupMeta:
+    """Load and validate metadata for a specific backup ID."""
+    p = paths or get_paths()
+    clean_id, _, meta = _resolve_backup(backup_id, p)
+    if meta is None:
+        raise BackupError(f"Backup {clean_id!r} is missing its .json metadata sidecar.")
+    return meta
 
 
 def restore_backup(
@@ -261,56 +510,139 @@ def restore_backup(
     no_pre_backup: bool = False,
     allow_unverified: bool = False,
 ) -> dict[str, Any]:
-    """Verify SHA-256 and archive safety, create optional pre-restore backup, and extract to data_dir."""
+    """Verify SHA-256 and archive safety, create optional pre-restore backup, and atomically swap restored data."""
     p = paths or get_paths()
     p.ensure_dirs()
-    clean_id, archive_path, meta = _resolve_backup(backup_id, p)
 
-    if meta is None or not meta.sha256:
-        if not allow_unverified:
+    with stack_lock(p):
+        clean_id, archive_path, meta = _resolve_backup(backup_id, p)
+
+        if meta is None or not meta.sha256:
+            if not allow_unverified:
+                raise BackupError(
+                    f"Backup {clean_id!r} is missing its .json SHA-256 verification sidecar. "
+                    "Pass --allow-unverified to restore without integrity verification."
+                )
+
+        # Verify SHA-256 integrity
+        actual_sha256 = _sha256_file(archive_path)
+        if meta is not None and actual_sha256 != meta.sha256:
             raise BackupError(
-                f"Backup {clean_id!r} is missing its .json SHA-256 verification sidecar. "
-                "Pass --allow-unverified to restore without integrity verification."
+                f"SHA-256 mismatch for backup {clean_id!r}: expected {meta.sha256}, got {actual_sha256}"
             )
 
-    # Verify SHA-256 integrity
-    actual_sha256 = _sha256_file(archive_path)
-    if meta is not None and actual_sha256 != meta.sha256:
-        raise BackupError(
-            f"SHA-256 mismatch for backup {clean_id!r}: expected {meta.sha256}, got {actual_sha256}"
+        read_mode = _tar_read_mode(archive_path)
+
+        # Validate every archive member (including tar-bomb byte/count caps) BEFORE modifying data_dir
+        try:
+            with tarfile.open(archive_path, mode=read_mode) as tar:
+                members = validate_tar_members(tar, p.data_dir)
+        except tarfile.TarError as exc:
+            raise BackupError(f"Invalid backup archive {archive_path.name}: {exc}") from exc
+
+        # Create pre-restore safety backup if data_dir is non-empty
+        pre_backup_id: str | None = None
+        has_existing_data = any(
+            entry.name not in EXCLUDED_TOP_LEVEL and not entry.name.startswith(".")
+            for entry in p.data_dir.iterdir()
         )
+        if not no_pre_backup and has_existing_data:
+            pre_meta, _ = create_backup(
+                cfg=None,
+                paths=p,
+                label="pre-restore",
+                prune=False,
+                _lock_held=True,
+            )
+            pre_backup_id = pre_meta.id
 
-    # Validate every archive member BEFORE modifying data_dir
-    try:
-        with tarfile.open(archive_path, mode="r:gz") as tar:
-            members = validate_tar_members(tar, p.data_dir)
-    except tarfile.TarError as exc:
-        raise BackupError(f"Invalid tar.gz archive {archive_path.name}: {exc}") from exc
+        # Extract into a sibling staging dir inside data_dir.parent (same filesystem for atomic os.replace)
+        staging_dir = Path(tempfile.mkdtemp(prefix=".restore-stage-", dir=str(p.data_dir.parent)))
+        rollback_dir = Path(tempfile.mkdtemp(prefix=".restore-rollback-", dir=str(p.data_dir.parent)))
+        preserve_rollback = False
+        try:
+            try:
+                with tarfile.open(archive_path, mode=read_mode) as tar:
+                    validated = validate_tar_members(tar, staging_dir)
+                    for member in validated:
+                        tar.extract(member, path=staging_dir, filter="data")
+            except (tarfile.TarError, OSError) as exc:
+                raise BackupError(f"Failed extracting backup {clean_id!r}: {exc}") from exc
 
-    # Create pre-restore safety backup if data_dir is non-empty
-    pre_backup_id: str | None = None
-    has_existing_data = any(
-        entry.name not in EXCLUDED_TOP_LEVEL and not entry.name.startswith(".")
-        for entry in p.data_dir.iterdir()
-    )
-    if not no_pre_backup and has_existing_data:
-        pre_meta, _ = create_backup(cfg=None, paths=p, label="pre-restore", prune=False)
-        pre_backup_id = pre_meta.id
+            # Identify restorable top-level entries from staging_dir; reject empty archives
+            staged_names = [
+                entry.name
+                for entry in sorted(staging_dir.iterdir())
+                if entry.name not in EXCLUDED_TOP_LEVEL and not entry.name.startswith(".")
+            ]
+            if not staged_names:
+                raise BackupError(
+                    f"Backup archive {clean_id!r} contains no restorable top-level entries."
+                )
 
-    # Extract validated archive safely using Python 3.12+ data filter (strips setuid/setgid & special files)
-    try:
-        with tarfile.open(archive_path, mode="r:gz") as tar:
-            validated = validate_tar_members(tar, p.data_dir)
-            for member in validated:
-                tar.extract(member, path=p.data_dir, filter="data")
-    except (tarfile.TarError, OSError) as exc:
-        raise BackupError(f"Failed extracting backup {clean_id!r}: {exc}") from exc
+            # Move ALL existing non-excluded top-level entries out to rollback_dir (preserving container_cache/Logs)
+            existing_names = [
+                entry.name
+                for entry in sorted(p.data_dir.iterdir())
+                if entry.name not in EXCLUDED_TOP_LEVEL and not entry.name.startswith(".")
+            ]
 
-    return {
-        "restored_id": meta.id if meta else clean_id,
-        "archive": str(archive_path),
-        "sha256": actual_sha256,
-        "verified": meta is not None,
-        "entries_extracted": len(members),
-        "pre_restore_backup_id": pre_backup_id,
-    }
+            moved_to_rollback: list[str] = []
+            moved_in: list[str] = []
+            try:
+                for name in existing_names:
+                    dest = p.data_dir / name
+                    if dest.exists() or dest.is_symlink():
+                        os.replace(dest, rollback_dir / name)
+                        moved_to_rollback.append(name)
+
+                for name in staged_names:
+                    os.replace(staging_dir / name, p.data_dir / name)
+                    moved_in.append(name)
+            except BaseException as exc:
+                # Roll back any partially swapped entries and attempt to restore EVERY original entry
+                rollback_errors: list[str] = []
+                for name in reversed(moved_in):
+                    cur = p.data_dir / name
+                    if cur.exists() or cur.is_symlink():
+                        try:
+                            os.replace(cur, staging_dir / name)
+                        except OSError as rm_exc:
+                            try:
+                                if cur.is_dir() and not cur.is_symlink():
+                                    shutil.rmtree(cur)
+                                else:
+                                    cur.unlink(missing_ok=True)
+                            except OSError as rm2_exc:
+                                rollback_errors.append(f"cleanup {name}: {rm_exc} / {rm2_exc}")
+                for name in reversed(moved_to_rollback):
+                    orig = rollback_dir / name
+                    if orig.exists() or orig.is_symlink():
+                        try:
+                            os.replace(orig, p.data_dir / name)
+                        except OSError as rb_exc:
+                            rollback_errors.append(f"restore {name}: {rb_exc}")
+
+                if rollback_errors:
+                    preserve_rollback = True
+                    raise BackupError(
+                        f"Failed atomically swapping restored backup {clean_id!r} ({exc}); "
+                        f"rollback encountered errors ({'; '.join(rollback_errors)}). "
+                        f"Original data preserved at {rollback_dir}."
+                    ) from exc
+                if isinstance(exc, OSError):
+                    raise BackupError(f"Failed atomically swapping restored backup {clean_id!r}: {exc}") from exc
+                raise
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            if not preserve_rollback:
+                shutil.rmtree(rollback_dir, ignore_errors=True)
+
+        return {
+            "restored_id": meta.id if meta else clean_id,
+            "archive": str(archive_path),
+            "sha256": actual_sha256,
+            "verified": meta is not None,
+            "entries_extracted": len(members),
+            "pre_restore_backup_id": pre_backup_id,
+        }

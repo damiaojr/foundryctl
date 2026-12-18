@@ -97,11 +97,27 @@ class FoundryPaths:
         return self.runtime_dir / "watchdog.lock"
 
     @property
+    def inhibit_state_file(self) -> Path:
+        return self.runtime_dir / "inhibit.json"
+
+    @property
+    def systemd_user_unit_file(self) -> Path:
+        return self.config_dir.parent / "systemd" / "user" / "foundryctl-watchdog.service"
+
+    @property
     def skill_install_file(self) -> Path:
         return self.home_dir / ".gemini" / "config" / "skills" / "foundryctl" / "SKILL.md"
 
+    @property
+    def desktop_entry_file(self) -> Path:
+        return self.data_root.parent / "applications" / "foundryctl.desktop"
+
+    @property
+    def desktop_icon_file(self) -> Path:
+        return self.data_root.parent / "icons" / "hicolor" / "scalable" / "apps" / "foundryctl.svg"
+
     def ensure_dirs(self) -> None:
-        """Create required XDG directories with safe permissions."""
+        """Create required XDG directories with strict 0700 permissions on private roots."""
         for directory in (
             self.config_dir,
             self.data_root,
@@ -109,13 +125,20 @@ class FoundryPaths:
             self.cache_dir,
             self.backups_dir,
             self.state_dir,
+            self.runtime_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
-        self.runtime_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(self.runtime_dir, 0o700)
-        except OSError:
-            pass
+        for private_dir in (
+            self.config_dir,
+            self.data_root,
+            self.state_dir,
+            self.backups_dir,
+            self.runtime_dir,
+        ):
+            try:
+                os.chmod(private_dir, 0o700)
+            except OSError:
+                pass
 
 
 def get_paths() -> FoundryPaths:
@@ -131,7 +154,7 @@ def get_paths() -> FoundryPaths:
     )
 
 
-def atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> None:
+def atomic_write_text(path: Path, content: str, *, mode: int | None = 0o600) -> None:
     """Atomically write UTF-8 text to *path* using a same-directory temp file + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
@@ -154,7 +177,7 @@ def atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> N
         raise
 
 
-def atomic_write_json(path: Path, data: Any, *, mode: int | None = None) -> None:
+def atomic_write_json(path: Path, data: Any, *, mode: int | None = 0o600) -> None:
     """Atomically serialize *data* as formatted JSON to *path*."""
     payload = json.dumps(data, indent=2, sort_keys=False) + "\n"
     atomic_write_text(path, payload, mode=mode)

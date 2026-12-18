@@ -5,14 +5,17 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
+import stat
 import tarfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from foundryctl.backups import create_backup, list_backups, restore_backup
+from foundryctl.backups import create_backup, list_backups, prune_backups, restore_backup, validate_tar_members
 from foundryctl.errors import BackupError
-from foundryctl.models import AppConfig
+from foundryctl.models import AppConfig, BackupRecord, ServerStatus
 from foundryctl.paths import FoundryPaths
 
 
@@ -177,3 +180,247 @@ def test_backup_metadata_traversal_sidecar_enforcement_and_normalized_id(isolate
     )
     assert res_unverified["restored_id"] == meta.id
     assert res_unverified["verified"] is False
+
+
+def test_backup_zstd_pinning_protected_labels_symlinks_and_image_digests(
+    isolated_xdg: FoundryPaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_foundry_data(isolated_xdg, world_title="Zstd Barovia")
+    # Seed a symlink inside Data that must be skipped with a warning (not archived)
+    sym_path = isolated_xdg.data_dir / "Data" / "dangling-link"
+    sym_path.symlink_to("/etc/passwd")
+
+    monkeypatch.setattr("foundryctl.backups.get_server_status", lambda cfg, probe_health=False: ServerStatus(state="stopped"))
+    monkeypatch.setattr(
+        "foundryctl.backups.get_image_digests",
+        lambda cfg: {"server": "docker.io/felddy/foundryvtt@sha256:" + "a" * 64},
+    )
+
+    cfg = AppConfig()
+    cfg.backup.retain = 1
+    cfg.backup.protected_labels = ["milestone"]
+
+    # 1. Create zstd pinned backup
+    warnings_out: list[str] = []
+    meta_zst, _ = create_backup(
+        cfg,
+        isolated_xdg,
+        label="session-zst",
+        pin=True,
+        compression="zstd",
+        warnings=warnings_out,
+    )
+    assert meta_zst.filename.endswith(".tar.zst")
+    assert meta_zst.compression == "zstd"
+    assert meta_zst.pinned is True
+    assert meta_zst.image_digests["server"].endswith("a" * 64)
+    assert any("Skipped 1 symlink" in w for w in warnings_out)
+    assert stat.S_IMODE(os.stat(isolated_xdg.backups_dir / meta_zst.filename).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(isolated_xdg.backups_dir / f"{meta_zst.id}.json").st_mode) == 0o600
+
+    # Verify symlink is NOT inside the zstd archive
+    with tarfile.open(isolated_xdg.backups_dir / meta_zst.filename, "r:zst") as tar:
+        assert not any(m.issym() for m in tar.getmembers())
+
+    # 2. Protected label and pinned backups survive pruning even with retain=1
+    meta_prot, _ = create_backup(cfg, isolated_xdg, label="milestone")
+    meta_reg1, _ = create_backup(cfg, isolated_xdg, label="regular-1")
+    meta_reg2, pruned = create_backup(cfg, isolated_xdg, label="regular-2")
+    assert pruned == [meta_reg1.id]
+    remaining_ids = {b.id for b in list_backups(isolated_xdg)}
+    assert remaining_ids == {meta_zst.id, meta_prot.id, meta_reg2.id}
+
+    # 3. Restore .tar.zst atomically removes stale files while preserving container_cache and Logs
+    stale_ldb = isolated_xdg.data_dir / "Data" / "worlds" / "barovia" / "stale.ldb"
+    stale_ldb.write_bytes(b"corrupt-leveldb-file")
+    logs_dir = isolated_xdg.data_dir / "Logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    (logs_dir / "foundry.log").write_text("keep-me\n", encoding="utf-8")
+
+    res = restore_backup(meta_zst.id, cfg, isolated_xdg, no_pre_backup=True)
+    assert res["restored_id"] == meta_zst.id
+    assert not stale_ldb.exists()
+    assert (isolated_xdg.data_dir / "container_cache" / "FoundryVTT-huge.zip").read_bytes() == b"excluded"
+    assert (logs_dir / "foundry.log").read_text(encoding="utf-8") == "keep-me\n"
+
+
+def test_backup_quiesce_hot_warning_disk_preflight_tar_bomb_and_atomic_rollback(
+    isolated_xdg: FoundryPaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_foundry_data(isolated_xdg, world_title="Safe World")
+    cfg = AppConfig()
+
+    # 1. Hot backup while running without quiesce produces warning
+    monkeypatch.setattr("foundryctl.backups.get_server_status", lambda c, probe_health=False: ServerStatus(state="running"))
+    monkeypatch.setattr("foundryctl.backups.get_image_digests", lambda c: {})
+    hot_meta, _ = create_backup(cfg, isolated_xdg, label="hot", prune=False, quiesce=False)
+    assert any("hot backup" in w.lower() for w in hot_meta.warnings)
+
+    # 2. Quiesce stops -> snapshots -> restarts cleanly
+    lifecycle: list[str] = []
+    monkeypatch.setattr("foundryctl.backups.stop_stack", lambda c, p: lifecycle.append("stop"))
+    monkeypatch.setattr(
+        "foundryctl.backups.start_stack",
+        lambda c, p, wait=False, allow_unprotected=False: lifecycle.append("start"),
+    )
+    q_meta, _ = create_backup(cfg, isolated_xdg, label="quiesced", prune=False, quiesce=True)
+    assert lifecycle == ["stop", "start"]
+    assert not any("hot backup" in w.lower() for w in q_meta.warnings)
+
+    # 3. Free-space preflight failure aborts cleanly before creating archive
+    monkeypatch.setattr(
+        "foundryctl.backups.shutil.disk_usage",
+        lambda _path: type("Usage", (), {"total": 1000, "used": 999, "free": 1024})(),
+    )
+    with pytest.raises(BackupError, match="Insufficient free disk space"):
+        create_backup(cfg, isolated_xdg, label="no-space", prune=False)
+
+    # 4. Tar-bomb byte cap & member count cap enforced even under allow_unverified=True
+    bomb_archive = isolated_xdg.backups_dir / "tarbomb.tar.gz"
+    with tarfile.open(bomb_archive, "w:gz") as tar:
+        ti = tarfile.TarInfo(name="Data/big.bin")
+        payload = b"0" * 4096
+        ti.size = len(payload)
+        tar.addfile(ti, io.BytesIO(payload))
+
+    with tarfile.open(bomb_archive, "r:gz") as tar:
+        with pytest.raises(BackupError, match="cumulative uncompressed size"):
+            validate_tar_members(tar, isolated_xdg.data_dir, max_uncompressed_bytes=1024)
+        with pytest.raises(BackupError, match="member count"):
+            validate_tar_members(tar, isolated_xdg.data_dir, max_member_count=0)
+
+    monkeypatch.setattr("foundryctl.backups.MAX_TAR_UNCOMPRESSED_BYTES", 1024)
+    # Restore uses default arg evaluated at def time, so test validate_tar_members hook via monkeypatch
+    monkeypatch.setattr(
+        "foundryctl.backups.validate_tar_members",
+        lambda tar, target_dir: validate_tar_members(tar, target_dir, max_uncompressed_bytes=1024),
+    )
+    with pytest.raises(BackupError, match="cumulative uncompressed size"):
+        restore_backup("tarbomb", cfg, isolated_xdg, no_pre_backup=True, allow_unverified=True)
+
+    # 5. Atomic swap rollback restores original Config/Data if os.replace fails mid-swap
+    monkeypatch.undo()
+    world_json = isolated_xdg.data_dir / "Data" / "worlds" / "barovia" / "world.json"
+    world_json.write_text(json.dumps({"id": "barovia", "title": "Pre-Swap Intact"}), encoding="utf-8")
+
+    real_replace = os.replace
+    replace_calls = {"count": 0}
+
+    def failing_swap(src: Any, dst: Any) -> None:
+        replace_calls["count"] += 1
+        # First two moves shift Config and Data into rollback_dir; fail on moving staged Data into data_dir
+        if str(dst).endswith("/Data") and ".restore-stage-" in str(src):
+            raise OSError("simulated mid-swap disk failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("foundryctl.backups.os.replace", failing_swap)
+    with pytest.raises(BackupError, match="Failed atomically swapping"):
+        restore_backup(q_meta.id, cfg, isolated_xdg, no_pre_backup=True)
+
+    # Original Data and Config were rolled back cleanly!
+    assert json.loads(world_json.read_text(encoding="utf-8"))["title"] == "Pre-Swap Intact"
+    assert (isolated_xdg.data_dir / "Config" / "options.json").exists()
+    # Temp stage/rollback dirs cleaned up
+    assert list(isolated_xdg.data_dir.parent.glob(".restore-stage-*")) == []
+    assert list(isolated_xdg.data_dir.parent.glob(".restore-rollback-*")) == []
+
+    # 6. Backwards-compatible loading of legacy JSON sidecar without new fields
+    legacy = BackupRecord.model_validate(
+        {
+            "id": "20261213T210000Z",
+            "created_at": "2026-12-13T21:00:00Z",
+            "label": "legacy",
+            "filename": "20261213T210000Z.tar.gz",
+            "size_bytes": 123,
+            "sha256": "0" * 64,
+            "foundry_version": "12.331",
+        }
+    )
+    assert legacy.pinned is False
+    assert legacy.compression == "gzip"
+    assert legacy.image_digests == {}
+
+
+def test_backup_review_fixes_empty_archive_full_swap_rollback_preserve_compression_and_quiesce_watchdog(
+    isolated_xdg: FoundryPaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from foundryctl.watchdog import load_watchdog_state, set_desired_state
+
+    _seed_foundry_data(isolated_xdg, world_title="Review World")
+    cfg = AppConfig()
+
+    # 1. Empty archive (no restorable top-level entries) is rejected before touching data_dir
+    empty_arch = isolated_xdg.backups_dir / "empty-backup.tar.gz"
+    with tarfile.open(empty_arch, "w:gz"):
+        pass
+    with pytest.raises(BackupError, match="no restorable top-level entries"):
+        restore_backup("empty-backup", cfg, isolated_xdg, no_pre_backup=True, allow_unverified=True)
+    assert (isolated_xdg.data_dir / "Config" / "options.json").exists()
+
+    # 2. Restore moves ALL existing non-excluded top-level entries (not only names in staging_dir)
+    meta, _ = create_backup(cfg, isolated_xdg, label="baseline", prune=False)
+    extra_dir = isolated_xdg.data_dir / "ExtraJunk"
+    extra_dir.mkdir(parents=True)
+    (extra_dir / "stale.txt").write_text("remove-on-restore", encoding="utf-8")
+    restore_backup(meta.id, cfg, isolated_xdg, no_pre_backup=True)
+    assert not extra_dir.exists()
+    assert (isolated_xdg.data_dir / "container_cache" / "FoundryVTT-huge.zip").exists()
+
+    # 3. Partial rollback failure preserves rollback_dir, restores other entries, and includes path in BackupError
+    real_replace = os.replace
+
+    def fail_swap_and_one_rollback(src: Any, dst: Any) -> None:
+        if str(dst).endswith("/Data") and ".restore-stage-" in str(src):
+            raise OSError("disk full during swap")
+        if str(dst).endswith("/Data") and ".restore-rollback-" in str(src):
+            raise OSError("rollback failure on Data")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("foundryctl.backups.os.replace", fail_swap_and_one_rollback)
+    with pytest.raises(BackupError, match="Original data preserved at") as exc_info:
+        restore_backup(meta.id, cfg, isolated_xdg, no_pre_backup=True)
+    rollback_dirs = list(isolated_xdg.data_dir.parent.glob(".restore-rollback-*"))
+    assert len(rollback_dirs) == 1
+    assert str(rollback_dirs[0]) in str(exc_info.value)
+    # Config WAS still restored even though Data rollback errored!
+    assert (isolated_xdg.data_dir / "Config" / "options.json").exists()
+    # Restore Data manually for subsequent checks
+    real_replace(rollback_dirs[0] / "Data", isolated_xdg.data_dir / "Data")
+    import shutil as _shutil
+
+    _shutil.rmtree(rollback_dirs[0], ignore_errors=True)
+    monkeypatch.undo()
+
+    # 4. tarfile.CompressionError is cleanly wrapped as BackupError
+    def raise_compression_err(*_a: Any, **_kw: Any) -> Any:
+        raise tarfile.CompressionError("zstd backend unavailable")
+
+    monkeypatch.setattr("foundryctl.backups.tarfile.open", raise_compression_err)
+    with pytest.raises(BackupError, match="Compression error creating zstd backup archive"):
+        create_backup(cfg, isolated_xdg, label="bad-zstd", compression="zstd", prune=False)
+    monkeypatch.undo()
+
+    # 5. --quiesce pauses watchdog desired_state during stop/snapshot, restores it, and does NOT mask primary BackupError
+    set_desired_state("running", isolated_xdg)
+    observed_desired_during_stop: list[str] = []
+    monkeypatch.setattr("foundryctl.backups.get_server_status", lambda c, probe_health=False: ServerStatus(state="running"))
+    monkeypatch.setattr("foundryctl.backups.get_image_digests", lambda c: {})
+    monkeypatch.setattr(
+        "foundryctl.backups.stop_stack",
+        lambda c, p: observed_desired_during_stop.append(load_watchdog_state(p).desired_state),
+    )
+
+    def fail_restart(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("podman restart blew up")
+
+    monkeypatch.setattr("foundryctl.backups.start_stack", fail_restart)
+    monkeypatch.setattr("foundryctl.backups.tarfile.open", raise_compression_err)
+
+    # Primary BackupError must propagate unmasked even when post-quiesce restart also raises!
+    with pytest.raises(BackupError, match="Compression error"):
+        create_backup(cfg, isolated_xdg, label="quiesce-fail", quiesce=True, prune=False)
+    assert observed_desired_during_stop == ["stopped"]
+    assert load_watchdog_state(isolated_xdg).desired_state == "running"

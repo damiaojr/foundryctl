@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import copy
+import ipaddress
 import json
 import os
 import shutil
 import socket
-from typing import Literal
+from datetime import datetime, timezone
+from typing import Any, Literal
 
 from foundryctl.agent import get_agent_status
 from foundryctl.backups import get_backups_summary
@@ -20,9 +23,13 @@ from foundryctl.models import (
     TunnelStatus,
 )
 from foundryctl.paths import FoundryPaths, atomic_write_json, get_paths, utc_now_iso
-from foundryctl.podman import get_podman_version, get_server_status, get_tunnel_status
-from foundryctl.secrets import get_secrets_status, load_secrets
+from foundryctl.podman import check_podman_unshare, get_podman_version, get_server_status, get_tunnel_status
+from foundryctl.secrets import get_secrets_status, has_admin_key_configured, load_secrets, redact_data
 from foundryctl.watchdog import get_watchdog_status
+
+STATE_UPTIME_SKIP_WINDOW_SECONDS = 15.0
+DISK_WARN_FREE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+DISK_ERROR_FREE_BYTES = 512 * 1024 * 1024  # 512 MiB
 
 
 def compute_overall_state(
@@ -42,13 +49,51 @@ def compute_overall_state(
     if not server.healthy:
         return "degraded"
     if tunnel.enabled:
-        if tunnel.state == "error":
+        if tunnel.state in {"error", "degraded"}:
             return "degraded"
         if tunnel.state == "starting":
             return "starting"
         if tunnel.state == "stopped":
             return "degraded"
     return "running"
+
+
+def _parse_iso_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    cleaned = value.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _should_skip_state_write(existing: dict[str, Any], candidate: dict[str, Any]) -> bool:
+    """Return True when state.json has no semantic changes worth rewriting to disk."""
+    ex_norm = copy.deepcopy(existing)
+    cand_norm = copy.deepcopy(candidate)
+    ex_ts = _parse_iso_timestamp(ex_norm.pop("updated_at", None))
+    cand_ts = _parse_iso_timestamp(cand_norm.pop("updated_at", None))
+    if ex_ts is None or cand_ts is None:
+        return False
+
+    if cand_norm.get("overall") == "stopped":
+        return ex_norm == cand_norm
+
+    elapsed = (cand_ts - ex_ts).total_seconds()
+    if 0.0 <= elapsed < STATE_UPTIME_SKIP_WINDOW_SECONDS:
+        if isinstance(ex_norm.get("server"), dict):
+            ex_norm["server"].pop("uptime_seconds", None)
+        if isinstance(cand_norm.get("server"), dict):
+            cand_norm["server"].pop("uptime_seconds", None)
+        return ex_norm == cand_norm
+
+    return ex_norm == cand_norm
 
 
 def refresh_status(
@@ -82,9 +127,20 @@ def refresh_status(
         backups=backups,
         credentials_configured=bool(secret_info["configured"]),
     )
+    redacted_payload = redact_data(payload.model_dump(), secrets)
+    payload = StatusPayload.model_validate(redacted_payload)
     if write_state:
-        p.ensure_dirs()
-        atomic_write_json(p.state_file, payload.model_dump(), mode=0o644)
+        should_write = True
+        if p.state_file.exists():
+            try:
+                existing_raw = json.loads(p.state_file.read_text(encoding="utf-8"))
+                if isinstance(existing_raw, dict) and _should_skip_state_write(existing_raw, redacted_payload):
+                    should_write = False
+            except (OSError, json.JSONDecodeError):
+                should_write = True
+        if should_write:
+            p.ensure_dirs()
+            atomic_write_json(p.state_file, redacted_payload, mode=0o600)
     return payload
 
 
@@ -132,6 +188,16 @@ def _port_is_listening(host: str, port: int) -> bool:
         return False
 
 
+def _is_loopback_host(host: str) -> bool:
+    cleaned = host.strip().lower()
+    if cleaned in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
 def run_doctor(cfg: AppConfig | None = None, paths: FoundryPaths | None = None) -> DoctorReport:
     """Run comprehensive non-destructive system & configuration diagnostics."""
     p = paths or get_paths()
@@ -152,16 +218,36 @@ def run_doctor(cfg: AppConfig | None = None, paths: FoundryPaths | None = None) 
             )
         )
 
-    # 2. Podman availability
+    # 2. Podman availability & rootless user namespace check
     podman_ver = get_podman_version()
     if podman_ver:
         checks.append(DoctorCheck(name="podman", status="ok", message=podman_ver))
+        unshare_ok, unshare_msg = check_podman_unshare()
+        if unshare_ok:
+            checks.append(DoctorCheck(name="podman_unshare", status="ok", message=unshare_msg))
+        else:
+            checks.append(
+                DoctorCheck(
+                    name="podman_unshare",
+                    status="error",
+                    message=unshare_msg,
+                    remediation="Verify /etc/subuid, /etc/subgid, and rootless Podman setup (`podman system migrate`).",
+                )
+            )
     else:
         checks.append(
             DoctorCheck(
                 name="podman",
                 status="error",
                 message="`podman` is not installed or not in PATH.",
+                remediation="Install rootless podman (e.g. `sudo pacman -S podman`).",
+            )
+        )
+        checks.append(
+            DoctorCheck(
+                name="podman_unshare",
+                status="error",
+                message="Skipped `podman unshare true` because `podman` is not available.",
                 remediation="Install rootless podman (e.g. `sudo pacman -S podman`).",
             )
         )
@@ -229,6 +315,87 @@ def run_doctor(cfg: AppConfig | None = None, paths: FoundryPaths | None = None) 
     else:
         checks.append(DoctorCheck(name="tunnel", status="ok", message=f"Tunnel mode: {config.tunnel.mode}."))
 
+    # 4a. Informational tunnel mode hint
+    if config.tunnel.mode == "quick":
+        checks.append(
+            DoctorCheck(
+                name="tunnel_mode",
+                status="ok",
+                message=(
+                    "Quick Tunnel mode: trycloudflare.com URLs change on every start/restart. "
+                    "Use `named` mode for a permanent URL."
+                ),
+            )
+        )
+    elif config.tunnel.mode == "named":
+        checks.append(
+            DoctorCheck(
+                name="tunnel_mode",
+                status="ok",
+                message=(
+                    f"Named Tunnel mode: permanent URL https://{config.tunnel.hostname}."
+                    if config.tunnel.hostname
+                    else "Named Tunnel mode configured."
+                ),
+            )
+        )
+    else:
+        checks.append(
+            DoctorCheck(
+                name="tunnel_mode",
+                status="ok",
+                message="Local-only mode (`tunnel.mode = \"none\"`); no public tunnel configured.",
+            )
+        )
+
+    # 4b. Admin key check when tunnel is enabled
+    loaded_secrets = load_secrets(p)
+    if config.tunnel.mode != "none":
+        if has_admin_key_configured(loaded_secrets, p):
+            checks.append(
+                DoctorCheck(
+                    name="admin_key",
+                    status="ok",
+                    message="FoundryVTT admin access key is configured for public tunnel exposure.",
+                )
+            )
+        else:
+            checks.append(
+                DoctorCheck(
+                    name="admin_key",
+                    status="warn",
+                    message=(
+                        f"Tunnel mode is `{config.tunnel.mode}` but neither FOUNDRY_ADMIN_KEY nor "
+                        "Config/admin.txt is configured."
+                    ),
+                    remediation="Run `foundryctl secrets set FOUNDRY_ADMIN_KEY` before starting with a public tunnel.",
+                )
+            )
+    else:
+        checks.append(DoctorCheck(name="admin_key", status="ok", message="Local-only mode (public tunnel disabled)."))
+
+    # 4c. Non-loopback bind host check
+    if _is_loopback_host(config.server.host):
+        checks.append(
+            DoctorCheck(
+                name="server_host",
+                status="ok",
+                message=f"Server bound to loopback address ({config.server.host}).",
+            )
+        )
+    else:
+        checks.append(
+            DoctorCheck(
+                name="server_host",
+                status="warn",
+                message=(
+                    f"server.host is set to non-loopback address {config.server.host!r}; "
+                    "FoundryVTT HTTP port will be exposed beyond localhost."
+                ),
+                remediation="Run `foundryctl config set server.host 127.0.0.1` unless LAN exposure is intentional.",
+            )
+        )
+
     # 5. Data directory writability
     try:
         p.ensure_dirs()
@@ -246,6 +413,41 @@ def run_doctor(cfg: AppConfig | None = None, paths: FoundryPaths | None = None) 
             )
     except OSError as exc:
         checks.append(DoctorCheck(name="data_dir", status="error", message=str(exc)))
+
+    # 5b. Disk space on backups filesystem
+    try:
+        usage = shutil.disk_usage(p.backups_dir)
+        free_bytes = int(usage.free)
+        free_mib = free_bytes / (1024 * 1024)
+        free_gib = free_bytes / (1024 * 1024 * 1024)
+        if free_bytes < DISK_ERROR_FREE_BYTES:
+            checks.append(
+                DoctorCheck(
+                    name="disk_space",
+                    status="error",
+                    message=f"Critically low disk space at {p.backups_dir}: {free_mib:.0f} MiB free (< 512 MiB).",
+                    remediation="Free disk space or prune old backups immediately.",
+                )
+            )
+        elif free_bytes < DISK_WARN_FREE_BYTES:
+            checks.append(
+                DoctorCheck(
+                    name="disk_space",
+                    status="warn",
+                    message=f"Low disk space at {p.backups_dir}: {free_gib:.2f} GiB free (< 2 GiB).",
+                    remediation="Free disk space or reduce `backup.retain`.",
+                )
+            )
+        else:
+            checks.append(
+                DoctorCheck(
+                    name="disk_space",
+                    status="ok",
+                    message=f"Disk space OK at {p.backups_dir}: {free_gib:.2f} GiB free.",
+                )
+            )
+    except OSError as exc:
+        checks.append(DoctorCheck(name="disk_space", status="error", message=f"Failed checking disk space: {exc}"))
 
     # 6. Port availability (warn only if port is busy while server is stopped)
     srv = get_server_status(config, probe_health=False) if podman_ver else ServerStatus()

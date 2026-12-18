@@ -2,13 +2,27 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
 SAFE_MODEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,127}$")
+SAFE_IMAGE_RE = re.compile(
+    r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?(?::[0-9]{1,5})?/)?"
+    r"[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*)*"
+    r"(?::[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127})?"
+    r"(?:@sha256:[0-9a-f]{64})?$"
+)
+SAFE_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$"
+)
+SAFE_HOST_LABEL_RE = re.compile(
+    r"^(?=.{1,253}$)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$"
+)
+SAFE_SIZE_RE = re.compile(r"^[1-9][0-9]*[bkmgBKMG]?$")
 
 
 def _validate_safe_identifier(value: str, field_label: str) -> str:
@@ -17,6 +31,25 @@ def _validate_safe_identifier(value: str, field_label: str) -> str:
         raise ValueError(
             f"{field_label} must start with an alphanumeric character and contain only "
             f"[A-Za-z0-9._-] (no leading '-', whitespace, or slashes); got {value!r}"
+        )
+    return cleaned
+
+
+def _validate_image_ref(value: str, field_label: str) -> str:
+    cleaned = value.strip()
+    if not cleaned or cleaned.startswith("-") or any(c.isspace() for c in cleaned) or not SAFE_IMAGE_RE.match(cleaned):
+        raise ValueError(
+            f"{field_label} must be a valid OCI image reference (registry/repo:tag and optional @sha256:...); "
+            f"got {value!r}"
+        )
+    return cleaned
+
+
+def _validate_size_spec(value: str, field_label: str) -> str:
+    cleaned = value.strip()
+    if not cleaned or cleaned.startswith("-") or not SAFE_SIZE_RE.match(cleaned):
+        raise ValueError(
+            f"{field_label} must be a positive size like '256m', '1536m', '2g', or '10m'; got {value!r}"
         )
     return cleaned
 
@@ -33,14 +66,40 @@ class ServerConfig(BaseModel):
     minify_static_files: bool = True
     preserve_config: bool = True
     startup_timeout_seconds: int = Field(default=120, ge=5, le=600)
+    memory_limit: str = "1536m"
+    pids_limit: int = Field(default=256, ge=16, le=65536)
+    log_max_size: str = "10m"
+    inhibit_sleep: bool = True
+
+    @field_validator("image")
+    @classmethod
+    def _validate_image(cls, v: str) -> str:
+        return _validate_image_ref(v, "server.image")
 
     @field_validator("host")
     @classmethod
     def _validate_host(cls, v: str) -> str:
         v = v.strip()
-        if not v or v.startswith("-"):
+        if not v or v.startswith("-") or any(c.isspace() for c in v):
             raise ValueError("server.host must be a valid non-empty host or IP")
+        try:
+            ipaddress.ip_address(v)
+            return v
+        except ValueError:
+            pass
+        if not SAFE_HOST_LABEL_RE.match(v):
+            raise ValueError(f"server.host must be a valid IP address or hostname; got {v!r}")
         return v
+
+    @field_validator("memory_limit")
+    @classmethod
+    def _validate_memory_limit(cls, v: str) -> str:
+        return _validate_size_spec(v, "server.memory_limit")
+
+    @field_validator("log_max_size")
+    @classmethod
+    def _validate_log_max_size(cls, v: str) -> str:
+        return _validate_size_spec(v, "server.log_max_size")
 
     @field_validator("pod_name", "container_name", "tunnel_container_name")
     @classmethod
@@ -54,7 +113,16 @@ class TunnelConfig(BaseModel):
     mode: Literal["quick", "named", "none"] = "quick"
     image: str = "docker.io/cloudflare/cloudflared:latest"
     hostname: str | None = None
+    protocol: Literal["auto", "http2", "quic"] = "auto"
+    metrics_port: int = Field(default=2000, ge=1024, le=65535)
     url_timeout_seconds: int = Field(default=45, ge=5, le=300)
+    memory_limit: str = "256m"
+    pids_limit: int = Field(default=128, ge=16, le=65536)
+
+    @field_validator("image")
+    @classmethod
+    def _validate_image(cls, v: str) -> str:
+        return _validate_image_ref(v, "tunnel.image")
 
     @field_validator("hostname")
     @classmethod
@@ -62,13 +130,24 @@ class TunnelConfig(BaseModel):
         if v is None:
             return None
         cleaned = v.strip().removeprefix("https://").removeprefix("http://").rstrip("/")
-        return cleaned or None
+        if not cleaned:
+            return None
+        if cleaned.startswith("-") or any(c.isspace() for c in cleaned) or not SAFE_HOSTNAME_RE.match(cleaned):
+            raise ValueError(f"tunnel.hostname must be a valid public hostname (FQDN); got {v!r}")
+        return cleaned
+
+    @field_validator("memory_limit")
+    @classmethod
+    def _validate_memory_limit(cls, v: str) -> str:
+        return _validate_size_spec(v, "tunnel.memory_limit")
 
 
 class BackupConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     retain: int = Field(default=10, ge=1, le=500)
+    compression: Literal["gzip", "zstd"] = "gzip"
+    protected_labels: list[str] = Field(default_factory=list)
 
 
 class WatchdogConfig(BaseModel):
@@ -77,6 +156,7 @@ class WatchdogConfig(BaseModel):
     interval_seconds: int = Field(default=15, ge=2, le=3600)
     max_restarts: int = Field(default=3, ge=0, le=50)
     backoff_base_seconds: int = Field(default=5, ge=1, le=300)
+    wake_grace_seconds: int = Field(default=45, ge=0, le=600)
 
 
 class AgentConfig(BaseModel):
@@ -115,6 +195,14 @@ class AppConfig(BaseModel):
     watchdog: WatchdogConfig = Field(default_factory=WatchdogConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
 
+    @model_validator(mode="after")
+    def _validate_cross_fields(self) -> "AppConfig":
+        if self.tunnel.mode != "none" and self.tunnel.metrics_port == self.server.port:
+            raise ValueError(
+                f"tunnel.metrics_port ({self.tunnel.metrics_port}) must not equal server.port ({self.server.port})"
+            )
+        return self
+
 
 # --- Canonical state.json / status --json models ---
 
@@ -128,6 +216,7 @@ class ServerStatus(BaseModel):
     local_url: str = "http://127.0.0.1:30000"
     uptime_seconds: int = 0
     active_world: str | None = None
+    active_users: int | None = None
     foundry_version: str | None = None
     error: str | None = None
 
@@ -135,7 +224,7 @@ class ServerStatus(BaseModel):
 class TunnelStatus(BaseModel):
     enabled: bool = True
     mode: Literal["quick", "named", "none"] = "quick"
-    state: Literal["stopped", "starting", "connected", "error"] = "stopped"
+    state: Literal["stopped", "starting", "connected", "degraded", "error"] = "stopped"
     public_url: str | None = None
     error: str | None = None
 
@@ -143,7 +232,7 @@ class TunnelStatus(BaseModel):
 class WatchdogStatus(BaseModel):
     running: bool = False
     pid: int | None = None
-    managed_by: Literal["systemd", "pid", "none"] = "none"
+    managed_by: Literal["systemd-user", "systemd", "pid", "none"] = "none"
     restart_count: int = 0
     last_check_at: str | None = None
     escalation_enabled: bool = False
@@ -189,6 +278,13 @@ class BackupMeta(BaseModel):
     size_bytes: int
     sha256: str
     foundry_version: str | None = None
+    pinned: bool = False
+    compression: str = "gzip"
+    image_digests: dict[str, str] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
+
+
+BackupRecord = BackupMeta
 
 
 class WorldInfo(BaseModel):
@@ -234,6 +330,7 @@ class DoctorReport(BaseModel):
 class AgentState(BaseModel):
     active: bool = False
     pid: int | None = None
+    pid_starttime: int | None = None
     window_address: str | None = None
     conversation_id: str | None = None
     escalation_enabled: bool = False
@@ -246,9 +343,10 @@ class AgentState(BaseModel):
 
 class WatchdogState(BaseModel):
     desired_state: Literal["running", "stopped"] = "stopped"
-    managed_by: Literal["systemd", "pid", "none"] = "none"
+    managed_by: Literal["systemd-user", "systemd", "pid", "none"] = "none"
     restart_count: int = 0
     last_check_at: str | None = None
     last_incident: str | None = None
     last_restart_at: str | None = None
+    wake_grace_until: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)

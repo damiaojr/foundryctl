@@ -81,6 +81,18 @@ def save_config(cfg: AppConfig, paths: FoundryPaths | None = None) -> Path:
 def _coerce_value(raw: str, current: Any, annotation_hint: str = "") -> Any:
     stripped = raw.strip()
     lower = stripped.lower()
+    if isinstance(current, list) or "list[" in annotation_hint:
+        if not stripped or lower in {"none", "null", "[]"}:
+            return []
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ConfigError(f"Expected JSON list or comma-separated values, got {raw!r}") from exc
+            if not isinstance(parsed, list):
+                raise ConfigError(f"Expected list value, got {raw!r}")
+            return [str(item).strip() for item in parsed if str(item).strip()]
+        return [item.strip() for item in stripped.split(",") if item.strip()]
     if lower in {"none", "null", ""}:
         return None
     if isinstance(current, bool) or "bool" in annotation_hint:
@@ -161,4 +173,8 @@ def validate_config(paths: FoundryPaths | None = None) -> tuple[bool, list[str],
 
     if cfg.tunnel.mode == "named" and not cfg.tunnel.hostname:
         issues.append("tunnel.mode is 'named' but tunnel.hostname is not configured.")
+    if cfg.tunnel.mode != "none" and cfg.tunnel.metrics_port == cfg.server.port:
+        issues.append(
+            f"tunnel.metrics_port ({cfg.tunnel.metrics_port}) must not equal server.port ({cfg.server.port})."
+        )
     return len(issues) == 0, issues, cfg
