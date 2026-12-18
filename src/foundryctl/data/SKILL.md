@@ -43,10 +43,10 @@ You are assisting a Dungeon Master running **FoundryVTT** locally on Linux/Omarc
   5. Copies the invite URL to the clipboard (unless `--no-copy`).
   6. Optionally launches Saga (`saga open <campaign-id>`) if `--saga` is given and `saga` is installed.
 - `foundryctl session check --json` — External pre-game smoke test verifying local `server_health`, `active_world`, external `public_url` HTTPS `/api/status` + WebSocket upgrade handshake, laptop `power`/battery safety, and disk/container memory `resources` (returns `ready_for_players`).
-- `foundryctl session end [--label <slug>] [--skip-backup] [--saga <campaign-id>] [--yes] --json`
+- `foundryctl session end [--label <slug>] [--skip-backup] [--no-sync] [--saga <campaign-id>] [--yes] --json`
   1. Guards against disconnecting active players (`active_users > 0` requires `--yes`).
   2. Stops the watchdog and FoundryVTT stack cleanly.
-  3. Takes a clean cold `post-session` backup (enriched with Saga session slug when `--saga` is given).
+  3. Takes a clean cold `post-session` backup (enriched with Saga session slug when `--saga` is given) and runs best-effort offsite `rclone` sync when `backup.rclone_auto_sync` is enabled (unless `--no-sync`).
 
 ### Configuration & Secrets
 - `foundryctl config show --json`
@@ -60,12 +60,14 @@ You are assisting a Dungeon Master running **FoundryVTT** locally on Linux/Omarc
   - `watchdog.low_battery_percent` (default `15`, `0` = disabled; auto-stop when discharging at or below threshold)
   - `watchdog.startup_grace_seconds` (default `30`) & `watchdog.wake_grace_seconds` (default `45`)
   - `backup.backend` (`tar` | `restic`), `backup.restic_repository`, `backup.compression` (`gzip` | `zstd`), `backup.retain`, `backup.stale_warning_days` (default `7`)
+  - `backup.rclone_remote` (`<remote>:<subdir>`), `backup.rclone_auto_sync` (default `false`), `backup.rclone_bwlimit` (e.g. `10M`, `500k`)
 
 ### Backups & Restore
-- `foundryctl backup create --label pre-session [--world-only] [--quiesce] [--pin] [--compression gzip|zstd] [--backend tar|restic] --json` — Create a full or fast `--world-only` (`Config/` + `Data/worlds/`) snapshot and enforce retention pruning.
+- `foundryctl backup create --label pre-session [--world-only] [--quiesce] [--pin] [--compression gzip|zstd] [--backend tar|restic] [--no-sync] --json` — Create a full or fast `--world-only` (`Config/` + `Data/worlds/`) snapshot, enforce retention pruning, and optionally auto-sync offsite via `rclone`.
 - `foundryctl backup list [--backend tar|restic] --json`
 - `foundryctl backup verify <backup-id> [--backend tar|restic] --json` — Verify tar SHA-256 + archive path-safety + worlds/config presence, or run `restic check` + snapshot lookup.
 - `foundryctl backup restic-init [--repo <path-or-uri>] --json` — Initialize a deduplicated/offsite restic repository (requires `RESTIC_PASSWORD` secret) and persist `backup.restic_repository`.
+- `foundryctl backup sync [--remote <remote:subdir>] [--dry-run] [--pull --yes] [--bwlimit <rate>] --json` — Push local backups (`rclone sync`) or pull them back (`rclone copy`, never deletes local files) with dedicated lock isolation and empty-source wipe protection.
 - `foundryctl backup restore <backup-id> --yes [--no-pre-backup] [--allow-unverified] [--backend tar|restic] --json` — Verifies integrity + safety, stops server if running, creates an automatic `pre-restore` safety backup, and restores cleanly.
 
 ### Worlds, Modules, Systems & Assets

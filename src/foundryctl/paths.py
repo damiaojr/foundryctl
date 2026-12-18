@@ -89,8 +89,16 @@ class FoundryPaths:
         return self.state_dir / "last-diagnosis.md"
 
     @property
+    def rclone_sync_state_file(self) -> Path:
+        return self.state_dir / "rclone-sync.json"
+
+    @property
     def stack_lock_file(self) -> Path:
         return self.runtime_dir / "stack.lock"
+
+    @property
+    def rclone_lock_file(self) -> Path:
+        return self.runtime_dir / "rclone.lock"
 
     @property
     def watchdog_state_lock_file(self) -> Path:

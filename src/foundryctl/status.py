@@ -606,6 +606,68 @@ def run_doctor(cfg: AppConfig | None = None, paths: FoundryPaths | None = None) 
                 )
             )
 
+    # 5e. rclone offsite sync prerequisites (only when backup.rclone_remote is configured)
+    if config.backup.rclone_remote:
+        rclone_bin = shutil.which("rclone")
+        if not rclone_bin:
+            checks.append(
+                DoctorCheck(
+                    name="rclone_sync",
+                    status="warn",
+                    message=(
+                        f"backup.rclone_remote is configured ({config.backup.rclone_remote}) "
+                        "but `rclone` is not installed or not in PATH."
+                    ),
+                    remediation="Install rclone (`sudo pacman -S rclone`) and configure a remote via `rclone config`.",
+                )
+            )
+        else:
+            from foundryctl.rclone_sync import list_rclone_remotes
+
+            remote_name = config.backup.rclone_remote.split(":", 1)[0]
+            try:
+                remotes = list_rclone_remotes()
+            except Exception as exc:
+                checks.append(
+                    DoctorCheck(
+                        name="rclone_sync",
+                        status="warn",
+                        message=(
+                            f"Could not inspect rclone remotes via `rclone listremotes`: "
+                            f"{redact(str(exc), loaded_secrets)}"
+                        ),
+                        remediation="Run `rclone listremotes` or `rclone config` to verify rclone configuration.",
+                    )
+                )
+            else:
+                if remote_name in remotes:
+                    auto_note = " (auto-sync enabled)" if config.backup.rclone_auto_sync else ""
+                    checks.append(
+                        DoctorCheck(
+                            name="rclone_sync",
+                            status="ok",
+                            message=(
+                                f"rclone remote `{remote_name}:` ready for "
+                                f"{config.backup.rclone_remote}{auto_note}."
+                            ),
+                        )
+                    )
+                else:
+                    checks.append(
+                        DoctorCheck(
+                            name="rclone_sync",
+                            status="warn",
+                            message=(
+                                f"rclone remote `{remote_name}:` (from backup.rclone_remote="
+                                f"{config.backup.rclone_remote}) is not configured in `rclone listremotes`."
+                            ),
+                            remediation=(
+                                f"Run `rclone config` to configure remote `{remote_name}` "
+                                "or update `backup.rclone_remote`."
+                            ),
+                        )
+                    )
+
     # 6. Port availability (warn only if port is busy while server is stopped)
     srv = get_server_status(config, probe_health=False) if podman_ver else ServerStatus()
     if srv.state in {"stopped", "exited"} and _port_is_listening(config.server.host, config.server.port):

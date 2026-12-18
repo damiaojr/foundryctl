@@ -179,4 +179,6 @@ def validate_config(paths: FoundryPaths | None = None) -> tuple[bool, list[str],
         )
     if cfg.backup.backend == "restic" and not cfg.backup.restic_repository:
         issues.append("backup.backend is 'restic' but backup.restic_repository is not configured.")
+    if cfg.backup.rclone_auto_sync and not cfg.backup.rclone_remote:
+        issues.append("backup.rclone_auto_sync is true but backup.rclone_remote is not configured.")
     return len(issues) == 0, issues, cfg

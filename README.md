@@ -10,6 +10,7 @@ Works anywhere rootless Podman and Python 3.12+ are available; optional desktop,
 - **Optional** (graceful degradation when absent):
   - `systemd --user` & `systemd-inhibit` — persistent watchdog unit and sleep/idle inhibition while FoundryVTT runs.
   - `restic` — encrypted, deduplicated local/offsite backup backend (`s3:`, `b2:`, `rclone:`, local path).
+  - `rclone` — local-first offsite backup sync (`foundryctl backup sync`, auto-sync after backups).
   - `zstd` — faster/smaller `tar.zst` archives (`--compression zstd`).
   - `agy` (Antigravity CLI) — interactive Gemini operator (`agent start|open`) and structured incident diagnosis (`agent diagnose`).
   - `wl-copy` / `xclip`, `omarchy-launch-tui` / `xdg-terminal-exec`, `hyprctl`, `omarchy-notification-send` / `notify-send`, `saga` — clipboard, terminal window focus, desktop alerts, and Saga DM companion integration.
@@ -90,7 +91,7 @@ Supports local `tar` archives (`gzip` or `zstd`) with SHA-256 sidecars and a plu
 
 ```bash
 # Tar snapshots (full or fast world-only; optional quiesce stop/start, pin against retention pruning, zstd)
-foundryctl backup create --label pre-session [--world-only] [--quiesce] [--pin] [--compression zstd]
+foundryctl backup create --label pre-session [--world-only] [--quiesce] [--pin] [--compression zstd] [--no-sync]
 foundryctl backup list [--backend tar|restic]
 foundryctl backup verify <backup-id> [--backend tar|restic]
 foundryctl backup restore <backup-id> --yes [--no-pre-backup] [--backend tar|restic]
@@ -99,6 +100,12 @@ foundryctl backup restore <backup-id> --yes [--no-pre-backup] [--backend tar|res
 foundryctl secrets set RESTIC_PASSWORD
 foundryctl backup restic-init --repo /path/to/repo   # Initializes repo & saves backup.restic_repository
 foundryctl config set backup.backend restic
+
+# Local-first offsite sync via rclone (mirrors local restic repo or tar backups dir)
+foundryctl config set backup.rclone_remote gdrive:foundry-backups
+foundryctl config set backup.rclone_auto_sync true   # Best-effort auto-sync after `backup create` & `session end`
+foundryctl config set backup.rclone_bwlimit 10M      # Optional bandwidth cap
+foundryctl backup sync [--remote <remote:subdir>] [--dry-run] [--pull --yes] [--bwlimit 10M]
 ```
 
 Restores validate SHA-256 checksums and tar member safety (blocking path traversal, absolute paths, device nodes, and symlink/hardlink escapes) and automatically take a `pre-restore` safety backup.

@@ -23,6 +23,61 @@ SAFE_HOST_LABEL_RE = re.compile(
     r"^(?=.{1,253}$)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$"
 )
 SAFE_SIZE_RE = re.compile(r"^[1-9][0-9]*[bkmgBKMG]?$")
+RCLONE_REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*:.+")
+RCLONE_BWLIMIT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?[kKmMgG]?$")
+
+
+def _validate_rclone_remote_str(value: str) -> str:
+    """Validate an rclone remote target strictly as '<remote_name>:<non_empty_subdir>'."""
+    if not isinstance(value, str):
+        raise ValueError(f"backup.rclone_remote must be a string; got {type(value).__name__}")
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError(
+            f"backup.rclone_remote must not contain newlines or control characters; got {value!r}"
+        )
+    cleaned = value.strip()
+    if not cleaned or cleaned.startswith("-"):
+        raise ValueError(
+            f"backup.rclone_remote must be a non-empty '<remote>:<subdir>' target and not start with '-'; got {value!r}"
+        )
+    if not RCLONE_REMOTE_RE.match(cleaned):
+        raise ValueError(
+            f"backup.rclone_remote must match '<remote_name>:<non_empty_subdir>' (e.g. 'gdrive:foundry-backups'); got {value!r}"
+        )
+    _, remote_path = cleaned.split(":", 1)
+    if not remote_path.strip():
+        raise ValueError(
+            f"backup.rclone_remote subdirectory path must not be empty or whitespace-only; got {value!r}"
+        )
+    segments = re.split(r"[/\\]", remote_path)
+    for seg in segments:
+        if seg.strip() == "..":
+            raise ValueError(
+                f"backup.rclone_remote must not contain '..' path traversal segments; got {value!r}"
+            )
+    meaningful_segments = [seg for seg in segments if seg.strip() and seg.strip() != "."]
+    if not meaningful_segments:
+        raise ValueError(
+            f"backup.rclone_remote refuses root-only remote targets to prevent wiping a cloud drive root; "
+            f"specify a subdirectory like 'gdrive:foundry-backups'; got {value!r}"
+        )
+    return cleaned
+
+
+def _validate_rclone_bwlimit_str(value: str) -> str:
+    """Validate an rclone bandwidth limit such as '10M', '500k', or '2.5G'."""
+    if not isinstance(value, str):
+        raise ValueError(f"backup.rclone_bwlimit must be a string; got {type(value).__name__}")
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError(
+            f"backup.rclone_bwlimit must not contain newlines or control characters; got {value!r}"
+        )
+    cleaned = value.strip()
+    if not cleaned or not RCLONE_BWLIMIT_RE.match(cleaned):
+        raise ValueError(
+            f"backup.rclone_bwlimit must match '<number>[k|M|G]' (e.g. '10M', '500k', '2.5M'); got {value!r}"
+        )
+    return cleaned
 
 
 def _validate_safe_identifier(value: str, field_label: str) -> str:
@@ -151,6 +206,9 @@ class BackupConfig(BaseModel):
     backend: Literal["tar", "restic"] = "tar"
     restic_repository: str | None = None
     stale_warning_days: int = Field(default=7, ge=0, le=365)
+    rclone_remote: str | None = None
+    rclone_auto_sync: bool = False
+    rclone_bwlimit: str | None = None
 
     @field_validator("restic_repository")
     @classmethod
@@ -169,6 +227,20 @@ class BackupConfig(BaseModel):
                 f"backup.restic_repository must not start with '-'; got {v!r}"
             )
         return cleaned
+
+    @field_validator("rclone_remote")
+    @classmethod
+    def _validate_rclone_remote(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return _validate_rclone_remote_str(v)
+
+    @field_validator("rclone_bwlimit")
+    @classmethod
+    def _validate_rclone_bwlimit(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return _validate_rclone_bwlimit_str(v)
 
 
 class WatchdogConfig(BaseModel):

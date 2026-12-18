@@ -20,10 +20,11 @@ from foundryctl.cli.common import (
     maybe_spinner,
 )
 from foundryctl.config import load_config, save_config
-from foundryctl.errors import BackupError, ConfigError
+from foundryctl.errors import BackupError, ConfigError, SecretError
 from foundryctl.models import AppConfig
 from foundryctl.paths import get_paths, stack_lock
 from foundryctl.podman import get_server_status, stop_stack
+from foundryctl.rclone_sync import sync_backups_offsite
 from foundryctl.restic_backend import (
     restic_backup,
     restic_check,
@@ -32,7 +33,7 @@ from foundryctl.restic_backend import (
     restic_restore,
     restic_snapshots,
 )
-from foundryctl.secrets import load_secrets
+from foundryctl.secrets import load_secrets, redact
 from foundryctl.status import refresh_status
 from foundryctl.watchdog import set_desired_state
 
@@ -76,6 +77,11 @@ def backup_create_cmd(
         "--backend",
         help="Backup backend override: tar or restic (defaults to config backup.backend).",
     ),
+    no_sync: bool = typer.Option(
+        False,
+        "--no-sync",
+        help="Skip automatic offsite rclone sync even if backup.rclone_auto_sync is enabled.",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Output JSON."),
 ) -> None:
     """Create a FoundryVTT backup using the tar or restic backend."""
@@ -87,6 +93,7 @@ def backup_create_cmd(
         if chosen_backend == "tar" and compression is not None and compression not in {"gzip", "zstd"}:
             raise BackupError(f"Unsupported --compression {compression!r}. Use 'gzip' or 'zstd'.")
 
+        secrets: dict[str, str] | None = None
         with maybe_spinner(f"Creating FoundryVTT {chosen_backend} backup...", j):
             if chosen_backend == "restic":
                 secrets = load_secrets(paths)
@@ -112,7 +119,42 @@ def backup_create_cmd(
                     world_only=world_only,
                 )
             refresh_status(cfg, paths, probe_health=False)
-        result = {"ok": True, "backup": meta.model_dump(), "pruned": pruned, "warnings": meta.warnings}
+
+        warnings = list(meta.warnings)
+        sync_result: dict[str, object] | None = None
+        if cfg.backup.rclone_auto_sync and cfg.backup.rclone_remote and not no_sync:
+            if chosen_backend != cfg.backup.backend:
+                warnings.append(
+                    "Skipping auto-sync: --backend override differs from configured backup.backend."
+                )
+            else:
+                sync_secrets: dict[str, str] = secrets if secrets is not None else {}
+                with maybe_spinner(f"Syncing backups offsite ({cfg.backup.rclone_remote})...", j):
+                    try:
+                        if secrets is None:
+                            try:
+                                sync_secrets = load_secrets(paths)
+                            except SecretError:
+                                sync_secrets = {}
+                        sync_result = sync_backups_offsite(cfg, paths, sync_secrets)
+                    except Exception as exc:
+                        safe_err = redact(str(exc), sync_secrets)
+                        sync_result = {
+                            "ok": False,
+                            "direction": "push",
+                            "remote": cfg.backup.rclone_remote,
+                            "error": safe_err,
+                        }
+                        warnings.append(f"Offsite rclone sync failed (local backup succeeded): {safe_err}")
+
+        result: dict[str, object] = {
+            "ok": True,
+            "backup": meta.model_dump(),
+            "pruned": pruned,
+            "warnings": warnings,
+        }
+        if sync_result is not None:
+            result["sync"] = sync_result
         if j:
             emit_json(result)
         else:
@@ -120,7 +162,9 @@ def backup_create_cmd(
             if meta.sha256:
                 detail_parts.append(f"sha256={meta.sha256[:12]}...")
             console.print(f"[green]Created backup[/green] {meta.id} ({', '.join(detail_parts)})")
-            for warning in meta.warnings:
+            if sync_result is not None and sync_result.get("ok"):
+                console.print(f"[green]Synced offsite[/green] -> {sync_result['remote']}")
+            for warning in warnings:
                 console.print(f"[yellow]Warning:[/yellow] {warning}")
 
 
@@ -322,3 +366,68 @@ def backup_restore_cmd(
                 f"[green]Restored backup[/green] {res['restored_id']} "
                 f"({res['entries_extracted']} entries, scope={res.get('scope', 'full')}, backend={chosen_backend})."
             )
+
+
+@backup_app.command("sync")
+def backup_sync_cmd(
+    ctx: typer.Context,
+    remote: str | None = typer.Option(
+        None,
+        "--remote",
+        help="Target rclone remote and subdirectory (e.g. gdrive:foundry-backups). Defaults to config backup.rclone_remote.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Preview rclone transfer without modifying local or remote files.",
+    ),
+    pull: bool = typer.Option(
+        False,
+        "--pull",
+        help="Pull backups from remote into local storage using `rclone copy` (never deletes local files).",
+    ),
+    bwlimit: str | None = typer.Option(
+        None,
+        "--bwlimit",
+        help="Bandwidth limit for rclone (e.g. 10M, 500k, 2.5M). Defaults to config backup.rclone_bwlimit.",
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt when pulling from remote."),
+    json_output: bool = typer.Option(False, "--json", help="Output JSON."),
+) -> None:
+    """Push local backups to an rclone remote (`rclone sync`) or pull them back (`rclone copy`)."""
+    j = is_json(ctx, json_output)
+    with handle_errors(j):
+        paths = get_paths()
+        cfg = load_config(paths)
+        target_label = remote or cfg.backup.rclone_remote or "<unconfigured remote>"
+        if pull and not dry_run:
+            confirm_destructive(
+                f"Pull backups from rclone remote {target_label!r} into local backup storage? "
+                "Local files will not be deleted, but matching files may be overwritten.",
+                yes=yes,
+                json_mode=j,
+            )
+        secrets = load_secrets(paths)
+        action_verb = "Pulling backups from" if pull else "Syncing backups to"
+        spinner_msg = f"{action_verb} {target_label}" + (" (dry-run)..." if dry_run else "...")
+        with maybe_spinner(spinner_msg, j):
+            res = sync_backups_offsite(
+                cfg,
+                paths,
+                secrets,
+                remote=remote,
+                dry_run=dry_run,
+                pull=pull,
+                bwlimit=bwlimit,
+            )
+        if j:
+            emit_json(res)
+        else:
+            mode_tag = " [dim](dry-run)[/dim]" if res["dry_run"] else ""
+            verb = "Pulled backups" if pull else "Synced backups"
+            console.print(
+                f"[green]{verb}[/green]{mode_tag}: {res['source']} -> {res['destination']} "
+                f"(backend={res['backend']})"
+            )
+            if res.get("output"):
+                console.print(f"[dim]{res['output']}[/dim]")

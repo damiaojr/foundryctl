@@ -30,7 +30,7 @@ from foundryctl.cli.common import (
     render_status_human,
 )
 from foundryctl.config import load_config
-from foundryctl.errors import FoundryError
+from foundryctl.errors import FoundryError, SecretError
 from foundryctl.foundry_data import set_default_world
 from foundryctl.models import SAFE_HOSTNAME_RE
 from foundryctl.paths import get_paths, stack_lock
@@ -41,7 +41,9 @@ from foundryctl.podman import (
     stop_stack,
     wait_for_stack_ready,
 )
-from foundryctl.secrets import load_secrets
+from foundryctl.rclone_sync import sync_backups_offsite
+from foundryctl.restic_backend import restic_backup, restic_prune
+from foundryctl.secrets import load_secrets, redact
 from foundryctl.status import (
     DISK_ERROR_FREE_BYTES,
     DISK_WARN_FREE_BYTES,
@@ -189,7 +191,12 @@ def session_start_cmd(
         if not skip_backup:
             bk_label = label or "pre-session"
             with maybe_spinner(f"Creating pre-session backup ({bk_label})...", j):
-                meta, _ = create_backup(cfg, paths, label=bk_label, prune=True)
+                if cfg.backup.backend == "restic":
+                    secrets = load_secrets(paths)
+                    meta = restic_backup(cfg, paths, secrets, label=bk_label)
+                    restic_prune(cfg, paths, secrets)
+                else:
+                    meta, _ = create_backup(cfg, paths, label=bk_label, prune=True)
                 backup_id = meta.id
                 warnings.extend(meta.warnings)
 
@@ -279,6 +286,11 @@ def session_end_cmd(
     ctx: typer.Context,
     label: str | None = typer.Option(None, "--label", "-l", help="Custom label for the post-session backup."),
     skip_backup: bool = typer.Option(False, "--skip-backup", help="Skip the post-session backup."),
+    no_sync: bool = typer.Option(
+        False,
+        "--no-sync",
+        help="Skip automatic offsite rclone sync even if backup.rclone_auto_sync is enabled.",
+    ),
     saga: str | None = typer.Option(None, "--saga", help="Optional Saga campaign ID/file to enrich backup label."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Proceed even if active players are still connected."),
     json_output: bool = typer.Option(False, "--json", help="Output JSON."),
@@ -309,6 +321,7 @@ def session_end_cmd(
         # 3. Cold post-session backup
         backup_id: str | None = None
         resolved_label: str | None = None
+        sync_result: dict[str, Any] | None = None
         if not skip_backup:
             if label:
                 resolved_label = label
@@ -319,11 +332,37 @@ def session_end_cmd(
             else:
                 resolved_label = "post-session"
 
+            secrets: dict[str, str] | None = None
             with maybe_spinner(f"Creating post-session backup ({resolved_label})...", j):
-                meta, _ = create_backup(cfg, paths, label=resolved_label, prune=True, quiesce=False)
+                if cfg.backup.backend == "restic":
+                    secrets = load_secrets(paths)
+                    meta = restic_backup(cfg, paths, secrets, label=resolved_label, quiesce=False)
+                    restic_prune(cfg, paths, secrets)
+                else:
+                    meta, _ = create_backup(cfg, paths, label=resolved_label, prune=True, quiesce=False)
                 backup_id = meta.id
                 resolved_label = meta.label
                 warnings.extend(meta.warnings)
+
+            if cfg.backup.rclone_auto_sync and cfg.backup.rclone_remote and not no_sync:
+                sync_secrets: dict[str, str] = secrets if secrets is not None else {}
+                with maybe_spinner(f"Syncing backups offsite ({cfg.backup.rclone_remote})...", j):
+                    try:
+                        if secrets is None:
+                            try:
+                                sync_secrets = load_secrets(paths)
+                            except SecretError:
+                                sync_secrets = {}
+                        sync_result = sync_backups_offsite(cfg, paths, sync_secrets)
+                    except Exception as exc:
+                        safe_err = redact(str(exc), sync_secrets)
+                        sync_result = {
+                            "ok": False,
+                            "direction": "push",
+                            "remote": cfg.backup.rclone_remote,
+                            "error": safe_err,
+                        }
+                        warnings.append(f"Offsite rclone sync failed (local backup succeeded): {safe_err}")
 
         payload = refresh_status(cfg, paths, probe_health=False)
         result: dict[str, Any] = {
@@ -335,12 +374,16 @@ def session_end_cmd(
             "warnings": warnings,
             "status": payload.model_dump(),
         }
+        if sync_result is not None:
+            result["sync"] = sync_result
         if j:
             emit_json(result)
         else:
             lines = ["FoundryVTT session ended cleanly."]
             if backup_id:
                 lines.append(f"Post-session backup: {backup_id}")
+            if sync_result is not None and sync_result.get("ok"):
+                lines.append(f"Offsite sync: {sync_result['remote']}")
             console.print(Panel.fit("\n".join(lines), title="Session Ended", border_style="green"))
             for warning in warnings:
                 console.print(f"[yellow]Warning:[/yellow] {warning}")
