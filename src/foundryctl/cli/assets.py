@@ -14,6 +14,7 @@ from rich.table import Table
 from foundryctl.assets import R2_CORS_POLICY, audit_assets, sync_assets_to_r2
 from foundryctl.cli.common import (
     console,
+    copy_to_clipboard,
     emit_json,
     format_bytes,
     handle_errors,
@@ -237,7 +238,12 @@ def assets_setup_r2_cmd(
                 border_style="green",
             )
         )
-        console.print(Panel.fit(cors_json, title="Cloudflare R2 CORS Policy JSON", border_style="yellow"))
+        console.print("[bold]Cloudflare R2 CORS Policy JSON:[/bold]")
+        sys.stdout.write(cors_json + "\n")
+        sys.stdout.flush()
+        copied, _ = copy_to_clipboard(cors_json, best_effort=True)
+        if copied:
+            console.print("[dim](Copied CORS JSON to clipboard)[/dim]")
         console.print("[bold]Next steps:[/bold]")
         for idx, step in enumerate(next_steps, 1):
             console.print(f"  {idx}. {step}")

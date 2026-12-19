@@ -662,8 +662,15 @@ def test_assets_setup_r2_noninteractive_cors_and_rollback(
     assert sec_after["R2_ACCESS_KEY_ID"] == "r2-key-id-999"
     assert sec_after["R2_SECRET_ACCESS_KEY"] == "r2-secret-key-999"
 
-    # 6. Human-readable output prints CORS policy JSON
+    # 6. Human-readable output prints borderless, copy-pasteable CORS policy JSON and copies to clipboard best-effort
     monkeypatch.setattr("foundryctl.cli.assets.save_config", save_config)
+    copied_payloads: list[tuple[str, bool]] = []
+
+    def _fake_copy_ok(text: str, *, best_effort: bool = False) -> tuple[bool, str | None]:
+        copied_payloads.append((text, best_effort))
+        return True, None
+
+    monkeypatch.setattr("foundryctl.cli.assets.copy_to_clipboard", _fake_copy_ok)
     res_human = runner.invoke(
         app,
         [
@@ -680,10 +687,35 @@ def test_assets_setup_r2_noninteractive_cors_and_rollback(
         input="r2-secret-key-999\n",
     )
     assert res_human.exit_code == 0, res_human.stdout
-    assert "ExposeHeaders" in res_human.stdout
-    assert "ETag" in res_human.stdout
-    assert "3000" in res_human.stdout
+    expected_cors = json.dumps(R2_CORS_POLICY, indent=2)
+    assert expected_cors in res_human.stdout
+    assert "(Copied CORS JSON to clipboard)" in res_human.stdout
+    assert copied_payloads == [(expected_cors, True)]
     assert "r2-secret-key-999" not in res_human.stdout
+
+    # When clipboard copy is unavailable, command still succeeds without the copied note
+    monkeypatch.setattr(
+        "foundryctl.cli.assets.copy_to_clipboard",
+        lambda text, *, best_effort=False: (False, "no clipboard"),
+    )
+    res_human_noclip = runner.invoke(
+        app,
+        [
+            "assets",
+            "setup-r2",
+            "--account-id",
+            "0123456789abcdef0123456789abcdef",
+            "--bucket",
+            "foundry-assets",
+            "--access-key-id",
+            "r2-key-id-999",
+            "--secret-key-stdin",
+        ],
+        input="r2-secret-key-999\n",
+    )
+    assert res_human_noclip.exit_code == 0, res_human_noclip.stdout
+    assert expected_cors in res_human_noclip.stdout
+    assert "(Copied CORS JSON to clipboard)" not in res_human_noclip.stdout
 
 
 # --- Feature 2: assets sync-r2 ---
