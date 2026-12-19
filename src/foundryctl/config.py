@@ -183,7 +183,7 @@ HARDWARE_PROFILES: dict[str, dict[str, dict[str, Any]]] = {
             "memory_limit": "160m",
             "cpu_limit": 0.5,
             "gomaxprocs": 1,
-            "protocol": "http2",
+            "protocol": "auto",
         },
         "watchdog": {
             "interval_seconds": 30,

@@ -110,7 +110,7 @@ This feeds both `foundryctl session check` and the companion Omarchy tray bar wi
 Apply a curated hardware resource preset in one command without touching unrelated settings (such as tunnel hostnames or backup remotes):
 
 ```bash
-foundryctl config profile low-spec   # 1280m RAM, 1.5 CPU, 896 MB V8 heap, 160m/0.5 CPU/GOMAXPROCS=1 HTTP/2 tunnel, 30s poll, 120m idle stop
+foundryctl config profile low-spec   # 1280m RAM, 1.5 CPU, 896 MB V8 heap, 160m/0.5 CPU/GOMAXPROCS=1 auto tunnel, 30s poll, 120m idle stop
 foundryctl config profile balanced   # Default laptop balance (1536m RAM, auto V8 heap, low-priority backups)
 foundryctl config profile server     # Always-on host (3072m RAM, inhibit_sleep=false, battery guard off, full backup priority)
 ```
@@ -118,5 +118,6 @@ foundryctl config profile server     # Always-on host (3072m RAM, inhibit_sleep=
 Additional low-spec safeguards:
 
 - **V8 Heap Cap (`NODE_OPTIONS`)**: Automatically sets `--max-old-space-size` to `70%` of `server.memory_limit` (min `256` MB) or explicit `server.node_max_old_space_mb`, preventing Node.js from hitting hard cgroup OOM kills.
+- **Tunnel Transport (`tunnel.protocol = "auto"`)**: `low-spec` keeps `tunnel.protocol = "auto"` so `cloudflared` negotiates QUIC by default — `http2` has been observed dropping large `1.68 MiB` `foundry.mjs` streams with HTTP/2 `INTERNAL_ERROR` on Cloudflare Named Tunnels, whereas `auto`/QUIC completes reliably.
 - **Low-Priority Background Backups (`backup.low_priority = true`)**: Wraps `restic` (`backup`/`prune`/`check`) and `rclone` (`sync`/`copy`) with `ionice -c 3 -t` and `nice -n 15`, sets `GOMAXPROCS=2` for `restic`, and passes `--transfers 2` to `rclone` to avoid saturating slow SSDs or laptop CPUs.
 - **Wi-Fi Power-Save Diagnostics (`wifi_power_save`)**: `foundryctl doctor` probes Linux wireless interfaces via `iw dev <iface> get power_save` and warns when power-save is enabled (with targeted advice for Marvell `mwifiex` UDP/WebSocket jitter and `tunnel.protocol = "http2"`).

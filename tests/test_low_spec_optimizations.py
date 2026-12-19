@@ -707,7 +707,7 @@ def test_config_profile_cli_and_presets(isolated_xdg: FoundryPaths) -> None:
     assert cfg_low.tunnel.memory_limit == "160m"
     assert cfg_low.tunnel.cpu_limit == 0.5
     assert cfg_low.tunnel.gomaxprocs == 1
-    assert cfg_low.tunnel.protocol == "http2"
+    assert cfg_low.tunnel.protocol == "auto"
     assert cfg_low.watchdog.interval_seconds == 30
     assert cfg_low.watchdog.idle_stop_minutes == 120
     assert cfg_low.watchdog.low_battery_percent == 15

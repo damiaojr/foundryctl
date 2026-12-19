@@ -52,7 +52,7 @@ You are assisting a Dungeon Master running **FoundryVTT** locally on Linux/Omarc
 - `foundryctl config show --json`
 - `foundryctl config get <section.key> --json`
 - `foundryctl config set <section.key> <value> --json`
-- `foundryctl config profile <low-spec|balanced|server> --json` — Apply a hardware resource preset (`memory_limit`, `cpu_limit`, `node_max_old_space_mb`, `gomaxprocs`, `tunnel.protocol`, watchdog/backup tuning) without overwriting unrelated keys.
+- `foundryctl config profile <low-spec|balanced|server> --json` — Apply a hardware resource preset (`memory_limit`, `cpu_limit`, `node_max_old_space_mb`, `gomaxprocs`, `tunnel.protocol`, watchdog/backup tuning) without overwriting unrelated keys. All presets (including `low-spec`) use `tunnel.protocol = "auto"` because `http2` can drop large `foundry.mjs` streams with HTTP/2 `INTERNAL_ERROR` on Cloudflare Named Tunnels, whereas `auto`/QUIC completes cleanly.
 - `foundryctl config validate --json`
 - `foundryctl secrets status --json` — Reports `configured`, `auth_mode` (`credentials|release_url|local_cache|none`), and key presence booleans.
 - Notable watchdog & backup config keys:
