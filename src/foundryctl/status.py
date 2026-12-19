@@ -6,9 +6,12 @@ import copy
 import ipaddress
 import json
 import os
+import re
 import shutil
 import socket
+import subprocess
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 from foundryctl.agent import get_agent_status
@@ -30,6 +33,8 @@ from foundryctl.watchdog import get_watchdog_status
 STATE_UPTIME_SKIP_WINDOW_SECONDS = 15.0
 DISK_WARN_FREE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 DISK_ERROR_FREE_BYTES = 512 * 1024 * 1024  # 512 MiB
+DEFAULT_NET_SYSFS_ROOT = Path("/sys/class/net")
+SAFE_IFACE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,15}$")
 
 
 def compute_overall_state(
@@ -83,6 +88,10 @@ def _should_skip_state_write(existing: dict[str, Any], candidate: dict[str, Any]
         return False
 
     if cand_norm.get("overall") == "stopped":
+        if isinstance(ex_norm.get("watchdog"), dict):
+            ex_norm["watchdog"].pop("last_check_at", None)
+        if isinstance(cand_norm.get("watchdog"), dict):
+            cand_norm["watchdog"].pop("last_check_at", None)
         return ex_norm == cand_norm
 
     elapsed = (cand_ts - ex_ts).total_seconds()
@@ -197,6 +206,107 @@ def _is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(cleaned).is_loopback
     except ValueError:
         return False
+
+
+def check_wifi_power_save(net_sysfs: Path = Path("/sys/class/net")) -> DoctorCheck:
+    """Check whether any Linux wireless interface has Wi-Fi power-save enabled."""
+    effective_root = DEFAULT_NET_SYSFS_ROOT if net_sysfs == Path("/sys/class/net") else net_sysfs
+    wifi_ifaces: list[tuple[str, str | None]] = []
+    try:
+        if effective_root.exists() and effective_root.is_dir():
+            for entry in sorted(effective_root.iterdir(), key=lambda p: p.name):
+                if not SAFE_IFACE_NAME_RE.match(entry.name):
+                    continue
+                try:
+                    if not (entry / "wireless").exists():
+                        continue
+                except OSError:
+                    continue
+                driver_name: str | None = None
+                try:
+                    driver_link = entry / "device" / "driver"
+                    if driver_link.exists() or driver_link.is_symlink():
+                        driver_name = driver_link.resolve().name
+                except OSError:
+                    driver_name = None
+                wifi_ifaces.append((entry.name, driver_name))
+    except OSError:
+        return DoctorCheck(
+            name="wifi_power_save",
+            status="ok",
+            message="No wireless interface detected.",
+        )
+
+    if not wifi_ifaces:
+        return DoctorCheck(
+            name="wifi_power_save",
+            status="ok",
+            message="No wireless interface detected.",
+        )
+
+    iw_bin = shutil.which("iw")
+    if not iw_bin:
+        iface_names = ", ".join(name for name, _ in wifi_ifaces)
+        return DoctorCheck(
+            name="wifi_power_save",
+            status="ok",
+            message=f"Wireless interface detected ({iface_names}); `iw` not installed (skipped power-save probe).",
+        )
+
+    warn_ifaces: list[tuple[str, str | None]] = []
+    ok_ifaces: list[str] = []
+    for iface, driver in wifi_ifaces:
+        try:
+            proc = subprocess.run(
+                [iw_bin, "dev", iface, "get", "power_save"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if proc.returncode != 0:
+            continue
+        stdout_text = proc.stdout or ""
+        if re.search(r"Power\s+save\s*:\s*on\b", stdout_text, re.IGNORECASE):
+            warn_ifaces.append((iface, driver))
+        elif re.search(r"Power\s+save\s*:\s*off\b", stdout_text, re.IGNORECASE):
+            ok_ifaces.append(iface)
+
+    if warn_ifaces:
+        labels = [f"{iface} ({drv})" if drv else iface for iface, drv in warn_ifaces]
+        first_iface = warn_ifaces[0][0]
+        has_mwifiex = any((drv or "").lower().startswith("mwifiex") for _, drv in warn_ifaces)
+        remediation = (
+            f"Disable Wi-Fi power-save with `sudo iw dev {first_iface} set power_save off` "
+            "or set `[connection] wifi.powersave = 2` in NetworkManager."
+        )
+        if has_mwifiex:
+            remediation += (
+                " Marvell `mwifiex` drivers suffer from UDP/WebSocket jitter under power-save; "
+                "also consider `foundryctl config set tunnel.protocol http2` (or `foundryctl config profile low-spec`)."
+            )
+        return DoctorCheck(
+            name="wifi_power_save",
+            status="warn",
+            message=f"Wi-Fi power-save is ON for {', '.join(labels)}; may cause WebSocket lag or tunnel drops.",
+            remediation=remediation,
+        )
+
+    if ok_ifaces:
+        return DoctorCheck(
+            name="wifi_power_save",
+            status="ok",
+            message=f"Wi-Fi power-save is OFF ({', '.join(ok_ifaces)}).",
+        )
+
+    iface_names = ", ".join(name for name, _ in wifi_ifaces)
+    return DoctorCheck(
+        name="wifi_power_save",
+        status="ok",
+        message=f"Wi-Fi power-save state could not be determined for {iface_names} (skipped).",
+    )
 
 
 def run_doctor(cfg: AppConfig | None = None, paths: FoundryPaths | None = None) -> DoctorReport:
@@ -713,6 +823,9 @@ def run_doctor(cfg: AppConfig | None = None, paths: FoundryPaths | None = None) 
                 remediation="Run `foundryctl skill install`.",
             )
         )
+
+    # 8. Wi-Fi power-save check (gracefully skipped/ok on non-wireless hosts or when `iw` is missing)
+    checks.append(check_wifi_power_save())
 
     overall_ok = all(check.status != "error" for check in checks)
     return DoctorReport(ok=overall_ok, checked_at=utc_now_iso(), checks=checks)

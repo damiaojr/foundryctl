@@ -34,7 +34,7 @@ foundryctl [OPTIONS] COMMAND [ARGS]...
 
 | Group | Subcommands | Summary |
 | --- | --- | --- |
-| [`foundryctl config`](#foundryctl-config) | `show`, `get`, `set`, `validate` | Inspect, update, and validate config.toml. |
+| [`foundryctl config`](#foundryctl-config) | `show`, `get`, `set`, `profile`, `validate` | Inspect, update, and validate config.toml. |
 | [`foundryctl secrets`](#foundryctl-secrets) | `status`, `set`, `unset` | Manage 0600 secrets.env without exposing secret values. |
 | [`foundryctl backup`](#foundryctl-backup) | `create`, `list`, `verify`, `restic-init`, `restore`, `sync` | Create, list, verify, and restore FoundryVTT data snapshots. |
 | [`foundryctl worlds`](#foundryctl-worlds) | `list`, `create`, `set-default` | List, create, and set the default FoundryVTT world. |
@@ -118,6 +118,7 @@ foundryctl stop [OPTIONS]
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--yes`, `-y` | `flag` | `false` | Proceed even if active players are connected. |
+| `--keep-watchdog` | `flag` | `false` | Keep any running background watchdog alive after stopping FoundryVTT. |
 | `--json` | `flag` | `false` | Output JSON. |
 
 ### `foundryctl restart`
@@ -261,6 +262,7 @@ foundryctl config COMMAND [ARGS]...
 | [`foundryctl config show`](#foundryctl-config-show) | Show the active configuration. |
 | [`foundryctl config get`](#foundryctl-config-get) | Get a single dotted config value. |
 | [`foundryctl config set`](#foundryctl-config-set) | Validate and set a dotted config value atomically. |
+| [`foundryctl config profile`](#foundryctl-config-profile) | Apply a hardware resource profile preset (low-spec, balanced, or server) to config.toml. |
 | [`foundryctl config validate`](#foundryctl-config-validate) | Validate config.toml syntax and schema. |
 
 ### `foundryctl config show`
@@ -311,6 +313,26 @@ foundryctl config set [OPTIONS] KEY VALUE
 | --- | --- | --- | --- |
 | `KEY` | `text` | *required* | Dotted key, e.g. tunnel.mode. |
 | `VALUE` | `text` | *required* | New value. |
+
+**Options**
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--json` | `flag` | `false` | Output JSON. |
+
+### `foundryctl config profile`
+
+Apply a hardware resource profile preset (low-spec, balanced, or server) to config.toml.
+
+```text
+foundryctl config profile [OPTIONS] NAME
+```
+
+**Arguments**
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `NAME` | `text` | *required* | Hardware profile preset: low-spec, balanced, or server. |
 
 **Options**
 

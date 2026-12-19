@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 from foundryctl.agent import _read_proc_cmdline, _read_proc_starttime
 from foundryctl.errors import ConfigError, PodmanError, TunnelError
-from foundryctl.models import AppConfig, ServerStatus, TunnelStatus
+from foundryctl.models import AppConfig, ServerStatus, TunnelStatus, parse_memory_limit_mb
 from foundryctl.paths import FoundryPaths, atomic_write_json, get_paths, stack_lock, utc_now_iso
 from foundryctl.secrets import detect_auth_mode, has_admin_key_configured, load_secrets, redact
 
@@ -958,6 +958,9 @@ def _sync_tunnel_podman_secret(cfg: AppConfig, secrets: dict[str, str]) -> bool:
     return False
 
 
+_parse_memory_limit_mb = parse_memory_limit_mb
+
+
 def _build_tunnel_run_cmd(cfg: AppConfig) -> list[str]:
     """Build hardened `podman run` command for the cloudflared sidecar container."""
     common_args = [
@@ -974,6 +977,10 @@ def _build_tunnel_run_cmd(cfg: AppConfig) -> list[str]:
         f"--memory={cfg.tunnel.memory_limit}",
         f"--log-opt=max-size={cfg.server.log_max_size}",
     ]
+    if cfg.tunnel.cpu_limit is not None:
+        common_args.append(f"--cpus={cfg.tunnel.cpu_limit}")
+    if cfg.tunnel.gomaxprocs is not None:
+        common_args.extend(["-e", f"GOMAXPROCS={cfg.tunnel.gomaxprocs}"])
     cloudflared_args = [
         "tunnel",
         "--no-autoupdate",
@@ -1148,6 +1155,16 @@ def _start_stack_locked(
         )
         pod_created = True
 
+        mem_mb = _parse_memory_limit_mb(cfg.server.memory_limit)
+        max_old_space = cfg.server.node_max_old_space_mb
+        if max_old_space is None and mem_mb is not None:
+            max_old_space = max(256, int(mem_mb * 0.70))
+        if max_old_space is not None and mem_mb is not None and max_old_space >= mem_mb:
+            if mem_mb > 1:
+                max_old_space = max(1, min(mem_mb - 1, max(int(mem_mb * 0.70), mem_mb - 64)))
+            else:
+                max_old_space = None
+
         server_cmd = [
             "run",
             "-d",
@@ -1160,23 +1177,31 @@ def _start_stack_locked(
             f"--pids-limit={cfg.server.pids_limit}",
             f"--memory={cfg.server.memory_limit}",
             f"--log-opt=max-size={cfg.server.log_max_size}",
-            "--health-cmd",
-            FOUNDRY_HEALTH_CMD,
-            "--health-interval=30s",
-            "--health-timeout=5s",
-            "--health-retries=3",
-            "--health-start-period=60s",
-            "-v",
-            f"{p.data_dir}:/data:Z",
-            "-v",
-            f"{p.cache_dir}:/data/container_cache:Z",
-            "-e",
-            f"CONTAINER_PRESERVE_CONFIG={'true' if cfg.server.preserve_config else 'false'}",
-            "-e",
-            f"FOUNDRY_MINIFY_STATIC_FILES={'true' if cfg.server.minify_static_files else 'false'}",
-            "-e",
-            "FOUNDRY_LOCAL_HOSTNAME=127.0.0.1",
         ]
+        if cfg.server.cpu_limit is not None:
+            server_cmd.append(f"--cpus={cfg.server.cpu_limit}")
+        server_cmd.extend(
+            [
+                "--health-cmd",
+                FOUNDRY_HEALTH_CMD,
+                "--health-interval=30s",
+                "--health-timeout=5s",
+                "--health-retries=3",
+                "--health-start-period=60s",
+                "-v",
+                f"{p.data_dir}:/data:Z",
+                "-v",
+                f"{p.cache_dir}:/data/container_cache:Z",
+                "-e",
+                f"CONTAINER_PRESERVE_CONFIG={'true' if cfg.server.preserve_config else 'false'}",
+                "-e",
+                f"FOUNDRY_MINIFY_STATIC_FILES={'true' if cfg.server.minify_static_files else 'false'}",
+                "-e",
+                "FOUNDRY_LOCAL_HOSTNAME=127.0.0.1",
+            ]
+        )
+        if max_old_space is not None:
+            server_cmd.extend(["-e", f"NODE_OPTIONS=--max-old-space-size={max_old_space}"])
         if cfg.tunnel.mode != "none":
             server_cmd.extend(["-e", "FOUNDRY_PROXY_SSL=true", "-e", "FOUNDRY_PROXY_PORT=443"])
             if cfg.tunnel.mode == "named" and cfg.tunnel.hostname:

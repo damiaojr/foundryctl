@@ -48,7 +48,7 @@ from foundryctl.podman import (
 )
 from foundryctl.secrets import load_secrets, set_secret, unset_secret
 from foundryctl.status import read_cached_status, refresh_status, run_doctor
-from foundryctl.watchdog import set_desired_state
+from foundryctl.watchdog import set_desired_state, stop_watchdog
 
 tunnel_app = typer.Typer(help="Control the Cloudflare Tunnel sidecar container.", no_args_is_help=True)
 
@@ -145,6 +145,11 @@ def start_cmd(
 def stop_cmd(
     ctx: typer.Context,
     yes: bool = typer.Option(False, "--yes", "-y", help="Proceed even if active players are connected."),
+    keep_watchdog: bool = typer.Option(
+        False,
+        "--keep-watchdog",
+        help="Keep any running background watchdog alive after stopping FoundryVTT.",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Output JSON."),
 ) -> None:
     """Stop and remove the FoundryVTT Podman pod."""
@@ -156,6 +161,11 @@ def stop_cmd(
         with stack_lock(paths):
             set_desired_state("stopped", paths)
             stop_stack(cfg, paths)
+        if not keep_watchdog:
+            try:
+                stop_watchdog(cfg, paths)
+            except Exception:
+                pass
         payload = refresh_status(cfg, paths, probe_health=False)
         if j:
             emit_json(payload.model_dump())

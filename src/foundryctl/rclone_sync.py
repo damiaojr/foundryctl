@@ -160,6 +160,15 @@ def sync_backups_offsite(
     direction = "pull" if pull else "push"
     subcommand = "copy" if pull else "sync"
 
+    prefix: list[str] = []
+    if cfg.backup.low_priority:
+        ionice_bin = shutil.which("ionice")
+        if ionice_bin:
+            prefix.extend([ionice_bin, "-c", "3", "-t"])
+        nice_bin = shutil.which("nice")
+        if nice_bin:
+            prefix.extend([nice_bin, "-n", "15"])
+
     with rclone_lock(p):
         if pull:
             local_path = _resolve_pull_destination(cfg, p)
@@ -169,7 +178,9 @@ def sync_backups_offsite(
                     os.chmod(local_path, 0o700)
                 except OSError:
                     pass
-            cmd: list[str] = [rclone_bin, "copy", "--fast-list", "--stats-one-line"]
+            cmd: list[str] = [*prefix, rclone_bin, "copy", "--fast-list", "--stats-one-line"]
+            if cfg.backup.low_priority:
+                cmd.extend(["--transfers", "2"])
             if clean_bwlimit:
                 cmd.extend(["--bwlimit", clean_bwlimit])
             if dry_run:
@@ -179,7 +190,9 @@ def sync_backups_offsite(
             dest_str = str(local_path)
         else:
             local_path = resolve_sync_source(cfg, p)
-            cmd = [rclone_bin, "sync", "--fast-list", "--stats-one-line"]
+            cmd = [*prefix, rclone_bin, "sync", "--fast-list", "--stats-one-line"]
+            if cfg.backup.low_priority:
+                cmd.extend(["--transfers", "2"])
             if clean_bwlimit:
                 cmd.extend(["--bwlimit", clean_bwlimit])
             if dry_run:

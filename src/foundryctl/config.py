@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -111,6 +112,14 @@ def _coerce_value(raw: str, current: Any, annotation_hint: str = "") -> Any:
             return int(stripped)
         except ValueError as exc:
             raise ConfigError(f"Expected integer value, got {raw!r}") from exc
+    if isinstance(current, float) or ("float" in annotation_hint and "str" not in annotation_hint):
+        try:
+            val = float(stripped)
+        except ValueError as exc:
+            raise ConfigError(f"Expected float value, got {raw!r}") from exc
+        if not math.isfinite(val):
+            raise ConfigError(f"Expected finite float value, got {raw!r}")
+        return val
     return stripped
 
 
@@ -160,6 +169,114 @@ def set_config_value(
 
     save_config(updated, p)
     return updated, get_config_value(updated, dotted_key)
+
+
+HARDWARE_PROFILES: dict[str, dict[str, dict[str, Any]]] = {
+    "low-spec": {
+        "server": {
+            "memory_limit": "1280m",
+            "cpu_limit": 1.5,
+            "node_max_old_space_mb": 896,
+            "inhibit_sleep": True,
+        },
+        "tunnel": {
+            "memory_limit": "160m",
+            "cpu_limit": 0.5,
+            "gomaxprocs": 1,
+            "protocol": "http2",
+        },
+        "watchdog": {
+            "interval_seconds": 30,
+            "idle_stop_minutes": 120,
+            "low_battery_percent": 15,
+        },
+        "backup": {
+            "low_priority": True,
+        },
+    },
+    "balanced": {
+        "server": {
+            "memory_limit": "1536m",
+            "cpu_limit": None,
+            "node_max_old_space_mb": None,
+            "inhibit_sleep": True,
+        },
+        "tunnel": {
+            "memory_limit": "256m",
+            "cpu_limit": None,
+            "gomaxprocs": None,
+            "protocol": "auto",
+        },
+        "watchdog": {
+            "interval_seconds": 15,
+            "idle_stop_minutes": 0,
+            "low_battery_percent": 15,
+        },
+        "backup": {
+            "low_priority": True,
+        },
+    },
+    "server": {
+        "server": {
+            "memory_limit": "3072m",
+            "cpu_limit": None,
+            "node_max_old_space_mb": None,
+            "inhibit_sleep": False,
+        },
+        "tunnel": {
+            "memory_limit": "256m",
+            "cpu_limit": None,
+            "gomaxprocs": None,
+            "protocol": "auto",
+        },
+        "watchdog": {
+            "interval_seconds": 15,
+            "idle_stop_minutes": 0,
+            "low_battery_percent": 0,
+        },
+        "backup": {
+            "low_priority": False,
+        },
+    },
+}
+
+
+def apply_config_profile(
+    profile_name: str,
+    paths: FoundryPaths | None = None,
+) -> tuple[AppConfig, list[dict[str, Any]]]:
+    """Apply a named hardware resource preset, validate via AppConfig, and save atomically."""
+    clean_name = profile_name.strip().lower()
+    if clean_name not in HARDWARE_PROFILES:
+        valid = ", ".join(HARDWARE_PROFILES)
+        raise ConfigError(f"Unknown hardware profile {profile_name!r}. Valid profiles: {valid}.")
+
+    p = paths or get_paths()
+    cfg = load_config(p)
+    data = cfg.model_dump()
+    preset = HARDWARE_PROFILES[clean_name]
+
+    applied: list[dict[str, Any]] = []
+    for section_name, section_updates in preset.items():
+        for field_name, new_val in section_updates.items():
+            old_val = data[section_name][field_name]
+            data[section_name][field_name] = new_val
+            applied.append(
+                {
+                    "key": f"{section_name}.{field_name}",
+                    "old": old_val,
+                    "new": new_val,
+                    "changed": old_val != new_val,
+                }
+            )
+
+    try:
+        updated = AppConfig.model_validate(data)
+    except ValidationError as exc:
+        raise ConfigError(f"Invalid configuration produced by profile {clean_name!r}: {exc}") from exc
+
+    save_config(updated, p)
+    return updated, applied
 
 
 def validate_config(paths: FoundryPaths | None = None) -> tuple[bool, list[str], AppConfig | None]:

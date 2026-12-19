@@ -27,10 +27,10 @@ You are assisting a Dungeon Master running **FoundryVTT** locally on Linux/Omarc
 - `foundryctl status [--notify] --json` — Probe Podman + HTTP `/api/status` + tunnel + watchdog + agent + backups and update `~/.local/state/foundryctl/state.json`.
 - `foundryctl status --state-only --json` — Fast read of cached `state.json` without invoking Podman.
 - `foundryctl start [--no-wait] [--allow-unprotected] --json` — Start rootless Podman pod (`foundryctl-pod`), FoundryVTT server (`foundryctl-server`), and configured Cloudflare tunnel (`foundryctl-tunnel`), mounting Podman secrets at `0400` and marking watchdog desired state as `running`.
-- `foundryctl stop [--yes] --json` — Stop/remove pod, clean up Podman secrets & `systemd-inhibit`, and mark watchdog desired state as `stopped`.
+- `foundryctl stop [--yes] [--keep-watchdog] --json` — Stop/remove pod, stop any running watchdog (unless `--keep-watchdog`), clean up Podman secrets & `systemd-inhibit`, and mark watchdog desired state as `stopped`.
 - `foundryctl restart [--no-wait] [--allow-unprotected] [--yes] --json` — Cleanly restart pod and containers.
 - `foundryctl health --json` — Direct HTTP probe against `http://127.0.0.1:<port>/api/status`.
-- `foundryctl doctor --json` — Run non-destructive checks for Podman, config, `0600` secrets, tunnel prerequisites, data dir, disk space, backup staleness, port, `agy`, and skill installation.
+- `foundryctl doctor --json` — Run non-destructive checks for Podman, config, `0600` secrets, tunnel prerequisites, data dir, disk space, backup staleness, port, `agy`, skill installation, and `wifi_power_save`.
 - `foundryctl url --json` / `foundryctl url --copy` — Show (or copy via `wl-copy`/`xclip`) the public Cloudflare URL or local URL.
 - `foundryctl logs --service server --tail 100 [--follow]` / `foundryctl logs --service tunnel --tail 100` — Inspect or stream redacted container logs.
 
@@ -52,6 +52,7 @@ You are assisting a Dungeon Master running **FoundryVTT** locally on Linux/Omarc
 - `foundryctl config show --json`
 - `foundryctl config get <section.key> --json`
 - `foundryctl config set <section.key> <value> --json`
+- `foundryctl config profile <low-spec|balanced|server> --json` — Apply a hardware resource preset (`memory_limit`, `cpu_limit`, `node_max_old_space_mb`, `gomaxprocs`, `tunnel.protocol`, watchdog/backup tuning) without overwriting unrelated keys.
 - `foundryctl config validate --json`
 - `foundryctl secrets status --json` — Reports `configured`, `auth_mode` (`credentials|release_url|local_cache|none`), and key presence booleans.
 - Notable watchdog & backup config keys:
@@ -60,7 +61,8 @@ You are assisting a Dungeon Master running **FoundryVTT** locally on Linux/Omarc
   - `watchdog.low_battery_percent` (default `15`, `0` = disabled; auto-stop when discharging at or below threshold)
   - `watchdog.startup_grace_seconds` (default `30`) & `watchdog.wake_grace_seconds` (default `45`)
   - `backup.backend` (`tar` | `restic`), `backup.restic_repository`, `backup.compression` (`gzip` | `zstd`), `backup.retain`, `backup.stale_warning_days` (default `7`)
-  - `backup.rclone_remote` (`<remote>:<subdir>`), `backup.rclone_auto_sync` (default `false`), `backup.rclone_bwlimit` (e.g. `10M`, `500k`)
+  - `server.cpu_limit`, `server.node_max_old_space_mb` (auto-defaults to 70% of `server.memory_limit` via `NODE_OPTIONS`), `tunnel.cpu_limit`, `tunnel.gomaxprocs`
+  - `backup.rclone_remote` (`<remote>:<subdir>`), `backup.rclone_auto_sync` (default `false`), `backup.rclone_bwlimit` (e.g. `10M`, `500k`), `backup.low_priority` (default `true`; wraps `restic`/`rclone` with `ionice -c 3 -t` + `nice -n 15`, `GOMAXPROCS=2`, `--transfers 2`)
 
 ### Backups & Restore
 - `foundryctl backup create --label pre-session [--world-only] [--quiesce] [--pin] [--compression gzip|zstd] [--backend tar|restic] [--no-sync] --json` — Create a full or fast `--world-only` (`Config/` + `Data/worlds/`) snapshot, enforce retention pruning, and optionally auto-sync offsite via `rclone`.

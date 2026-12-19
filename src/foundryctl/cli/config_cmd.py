@@ -9,7 +9,13 @@ import typer
 from rich.table import Table
 
 from foundryctl.cli.common import console, emit_json, err_console, handle_errors, is_json
-from foundryctl.config import get_config_value, load_config, set_config_value, validate_config
+from foundryctl.config import (
+    apply_config_profile,
+    get_config_value,
+    load_config,
+    set_config_value,
+    validate_config,
+)
 from foundryctl.errors import SecretError
 from foundryctl.paths import get_paths
 from foundryctl.secrets import (
@@ -79,6 +85,43 @@ def config_set(
             emit_json({"ok": True, "key": key, "value": updated_val})
         else:
             console.print(f"[green]Updated[/green] {key} = {updated_val!r}")
+
+
+@config_app.command("profile")
+def config_profile(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="Hardware profile preset: low-spec, balanced, or server."),
+    json_output: bool = typer.Option(False, "--json", help="Output JSON."),
+) -> None:
+    """Apply a hardware resource profile preset (low-spec, balanced, or server) to config.toml."""
+    j = is_json(ctx, json_output)
+    with handle_errors(j):
+        paths = get_paths()
+        _, applied = apply_config_profile(name, paths)
+        clean_name = name.strip().lower()
+        if j:
+            emit_json(
+                {
+                    "ok": True,
+                    "profile": clean_name,
+                    "applied": applied,
+                    "config_file": str(paths.config_file),
+                }
+            )
+        else:
+            table = Table(title=f"Applied hardware profile: {clean_name}")
+            table.add_column("Key", style="bold cyan")
+            table.add_column("Previous")
+            table.add_column("New", style="green")
+            for entry in applied:
+                old_str = "none" if entry["old"] is None else str(entry["old"])
+                new_str = "none" if entry["new"] is None else str(entry["new"])
+                table.add_row(entry["key"], old_str, new_str)
+            console.print(table)
+            console.print(
+                f"[green]Saved[/green] {paths.config_file}. "
+                "Restart the stack (`foundryctl restart`) for container limits to take effect."
+            )
 
 
 @config_app.command("validate")

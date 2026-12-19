@@ -435,6 +435,27 @@ def watchdog_tick(
 
     p = paths or get_paths()
     p.ensure_dirs()
+
+    # Fast zero-fork / zero-write path when server is intentionally stopped
+    initial_state = load_watchdog_state(p)
+    if initial_state.desired_state == "stopped":
+        wstate = initial_state
+        if wstate.active_incident is not None or wstate.idle_since is not None or wstate.healthy_streak != 0:
+            def _clear_stopped_once(st: WatchdogState) -> None:
+                if st.desired_state == "stopped":
+                    st.active_incident = None
+                    st.healthy_streak = 0
+                    st.idle_since = None
+
+            wstate = _update_watchdog_state(p, _clear_stopped_once)
+        if wstate.desired_state == "stopped":
+            return {
+                "action": "idle_stopped",
+                "incident": None,
+                "restart_count": wstate.restart_count,
+                "overall": "stopped",
+            }
+
     secrets = load_secrets(p)
     cur_wall = float(wall_clock_fn())
     cur_mono = float(mono_clock_fn())
@@ -809,6 +830,7 @@ def watchdog_tick(
                     else:
                         action = "exhausted" if wstate.desired_state == "running" else "aborted"
     else:
+        action = "idle_stopped"
         if wstate.active_incident is not None or wstate.healthy_streak != 0 or wstate.idle_since is not None:
             def _clear_stopped(st: WatchdogState) -> None:
                 if st.desired_state == "stopped":
@@ -875,8 +897,9 @@ def run_watchdog_loop(
     try:
         while not stop_requested:
             config = load_config(p)
+            tick_result: dict[str, Any] | None = None
             try:
-                watchdog_tick(
+                tick_result = watchdog_tick(
                     config,
                     p,
                     sleep_fn=sleep_fn,
@@ -889,7 +912,12 @@ def run_watchdog_loop(
             iterations += 1
             if max_iterations is not None and iterations >= max_iterations:
                 break
-            remaining = float(config.watchdog.interval_seconds)
+            sleep_interval = (
+                max(config.watchdog.interval_seconds, 60)
+                if isinstance(tick_result, dict) and tick_result.get("action") == "idle_stopped"
+                else config.watchdog.interval_seconds
+            )
+            remaining = float(sleep_interval)
             while remaining > 0 and not stop_requested:
                 step = min(1.0, remaining)
                 sleep_fn(step)

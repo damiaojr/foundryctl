@@ -25,8 +25,9 @@ def isolated_xdg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FoundryPath
     monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg))
     monkeypatch.setenv("XDG_DATA_HOME", str(data))
     monkeypatch.setenv("XDG_STATE_HOME", str(state))
-    # Isolate sysfs power supply default from host laptop battery state
+    # Isolate sysfs power supply & network defaults from host laptop hardware state
     monkeypatch.setattr("foundryctl.watchdog.DEFAULT_POWER_SYSFS_ROOT", tmp_path / "sysfs_power_empty")
+    monkeypatch.setattr("foundryctl.status.DEFAULT_NET_SYSFS_ROOT", tmp_path / "sysfs_net_empty")
     paths = get_paths()
     paths.ensure_dirs()
     return paths

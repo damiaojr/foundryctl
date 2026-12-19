@@ -25,6 +25,8 @@ Both `foundryctl-server` and `foundryctl-tunnel` run inside a rootless Podman po
 | Privilege escalation | `--security-opt=no-new-privileges:true` | `--security-opt=no-new-privileges:true` |
 | Root filesystem | Writable `/data` volume only | `--read-only` root filesystem |
 | Memory limit | `server.memory_limit` (`1536m`) | `tunnel.memory_limit` (`256m`) |
+| V8 heap / Go threads | `NODE_OPTIONS=--max-old-space-size` (70% of RAM or `server.node_max_old_space_mb`) | `tunnel.gomaxprocs` (`GOMAXPROCS`) |
+| CPU quota | `server.cpu_limit` (`--cpus`, optional) | `tunnel.cpu_limit` (`--cpus`, optional) |
 | PIDs limit | `server.pids_limit` (`256`) | `tunnel.pids_limit` (`128`) |
 | Log rotation | `server.log_max_size` (`10m`) | `server.log_max_size` (`10m`) |
 
@@ -67,6 +69,7 @@ foundryctl watchdog stop         # Stops supervisor cleanly
 
 - Uses a persistent `systemd --user` unit (`~/.config/systemd/user/foundryctl-watchdog.service`) when `systemd` is available, with automatic detached subprocess fallback (`--no-systemd`).
 - Tracks `desired_state` (`running` vs `stopped`) so manually stopping the server (`foundryctl stop`) never fights the watchdog.
+- **Zero-churn idle behavior**: `foundryctl stop` stops any running watchdog by default (pass `--keep-watchdog` to leave it active). If kept running while stopped, the watchdog skips `podman inspect` forks and `watchdog.json`/`state.json` writes, backing off its sleep interval to at least `60s`.
 
 ### Grace Periods, Backoff & Auto-Clearing Incidents
 
@@ -101,3 +104,19 @@ foundryctl config set watchdog.low_battery_percent 15
 - `server.active_world`, `server.active_users`, `server.foundry_version`, `server.uptime_seconds`
 
 This feeds both `foundryctl session check` and the companion Omarchy tray bar widget.
+
+### Old-Laptop / Low-Spec Hardware Optimizations
+
+Apply a curated hardware resource preset in one command without touching unrelated settings (such as tunnel hostnames or backup remotes):
+
+```bash
+foundryctl config profile low-spec   # 1280m RAM, 1.5 CPU, 896 MB V8 heap, 160m/0.5 CPU/GOMAXPROCS=1 HTTP/2 tunnel, 30s poll, 120m idle stop
+foundryctl config profile balanced   # Default laptop balance (1536m RAM, auto V8 heap, low-priority backups)
+foundryctl config profile server     # Always-on host (3072m RAM, inhibit_sleep=false, battery guard off, full backup priority)
+```
+
+Additional low-spec safeguards:
+
+- **V8 Heap Cap (`NODE_OPTIONS`)**: Automatically sets `--max-old-space-size` to `70%` of `server.memory_limit` (min `256` MB) or explicit `server.node_max_old_space_mb`, preventing Node.js from hitting hard cgroup OOM kills.
+- **Low-Priority Background Backups (`backup.low_priority = true`)**: Wraps `restic` (`backup`/`prune`/`check`) and `rclone` (`sync`/`copy`) with `ionice -c 3 -t` and `nice -n 15`, sets `GOMAXPROCS=2` for `restic`, and passes `--transfers 2` to `rclone` to avoid saturating slow SSDs or laptop CPUs.
+- **Wi-Fi Power-Save Diagnostics (`wifi_power_save`)**: `foundryctl doctor` probes Linux wireless interfaces via `iw dev <iface> get power_save` and warns when power-save is enabled (with targeted advice for Marvell `mwifiex` UDP/WebSocket jitter and `tunnel.protocol = "http2"`).

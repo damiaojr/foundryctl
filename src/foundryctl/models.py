@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import re
 from typing import Any, Literal
 
@@ -23,6 +24,7 @@ SAFE_HOST_LABEL_RE = re.compile(
     r"^(?=.{1,253}$)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$"
 )
 SAFE_SIZE_RE = re.compile(r"^[1-9][0-9]*[bkmgBKMG]?$")
+_MEM_LIMIT_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(b|k|kb|kib|m|mb|mib|g|gb|gib)?\s*$", re.IGNORECASE)
 RCLONE_REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*:.+")
 RCLONE_BWLIMIT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?[kKmMgG]?$")
 
@@ -109,6 +111,36 @@ def _validate_size_spec(value: str, field_label: str) -> str:
     return cleaned
 
 
+def parse_memory_limit_mb(limit: str) -> int | None:
+    """Parse a container memory limit string (e.g. '1536m', '2g', '512mb', '2097152k') into integer MiB."""
+    if not isinstance(limit, str):
+        return None
+    match = _MEM_LIMIT_RE.match(limit)
+    if not match:
+        return None
+    num = float(match.group(1))
+    if not math.isfinite(num) or num <= 0:
+        return None
+    unit = (match.group(2) or "b").lower()
+    if unit in {"m", "mb", "mib"}:
+        mb = num
+    elif unit in {"g", "gb", "gib"}:
+        mb = num * 1024.0
+    elif unit in {"k", "kb", "kib"}:
+        mb = num / 1024.0
+    else:
+        mb = num / (1024.0 * 1024.0)
+    if not math.isfinite(mb) or mb < 1.0:
+        return None
+    return int(mb)
+
+
+def _reject_bool_numeric(v: Any, field_label: str) -> Any:
+    if isinstance(v, bool):
+        raise ValueError(f"{field_label} must be a number, not a boolean; got {v!r}")
+    return v
+
+
 class ServerConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -122,9 +154,36 @@ class ServerConfig(BaseModel):
     preserve_config: bool = True
     startup_timeout_seconds: int = Field(default=120, ge=5, le=600)
     memory_limit: str = "1536m"
+    cpu_limit: float | None = Field(default=None, gt=0.0, le=64.0, allow_inf_nan=False)
+    node_max_old_space_mb: int | None = Field(default=None, ge=256, le=32768)
     pids_limit: int = Field(default=256, ge=16, le=65536)
     log_max_size: str = "10m"
     inhibit_sleep: bool = True
+
+    @field_validator("cpu_limit", "node_max_old_space_mb", mode="before")
+    @classmethod
+    def _reject_bool_limits(cls, v: Any, info: Any) -> Any:
+        return _reject_bool_numeric(v, f"server.{info.field_name}")
+
+    @field_validator("cpu_limit")
+    @classmethod
+    def _validate_cpu_limit(cls, v: float | None) -> float | None:
+        if v is None:
+            return None
+        if not math.isfinite(v):
+            raise ValueError(f"server.cpu_limit must be a finite number; got {v!r}")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_heap_against_memory_limit(self) -> "ServerConfig":
+        if self.node_max_old_space_mb is not None:
+            mem_mb = parse_memory_limit_mb(self.memory_limit)
+            if mem_mb is not None and self.node_max_old_space_mb >= mem_mb:
+                raise ValueError(
+                    f"server.node_max_old_space_mb ({self.node_max_old_space_mb}) must be strictly less than "
+                    f"server.memory_limit ({self.memory_limit} = {mem_mb} MiB)"
+                )
+        return self
 
     @field_validator("image")
     @classmethod
@@ -172,7 +231,23 @@ class TunnelConfig(BaseModel):
     metrics_port: int = Field(default=2000, ge=1024, le=65535)
     url_timeout_seconds: int = Field(default=45, ge=5, le=300)
     memory_limit: str = "256m"
+    cpu_limit: float | None = Field(default=None, gt=0.0, le=16.0, allow_inf_nan=False)
+    gomaxprocs: int | None = Field(default=None, ge=1, le=32)
     pids_limit: int = Field(default=128, ge=16, le=65536)
+
+    @field_validator("cpu_limit", "gomaxprocs", mode="before")
+    @classmethod
+    def _reject_bool_limits(cls, v: Any, info: Any) -> Any:
+        return _reject_bool_numeric(v, f"tunnel.{info.field_name}")
+
+    @field_validator("cpu_limit")
+    @classmethod
+    def _validate_cpu_limit(cls, v: float | None) -> float | None:
+        if v is None:
+            return None
+        if not math.isfinite(v):
+            raise ValueError(f"tunnel.cpu_limit must be a finite number; got {v!r}")
+        return v
 
     @field_validator("image")
     @classmethod
@@ -209,6 +284,7 @@ class BackupConfig(BaseModel):
     rclone_remote: str | None = None
     rclone_auto_sync: bool = False
     rclone_bwlimit: str | None = None
+    low_priority: bool = True
 
     @field_validator("restic_repository")
     @classmethod

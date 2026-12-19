@@ -109,6 +109,8 @@ def _restic_env(
         env.pop(conflict_var, None)
     env["RESTIC_REPOSITORY"] = repo
     env["RESTIC_PASSWORD"] = password
+    if cfg.backup.low_priority and "GOMAXPROCS" not in os.environ:
+        env["GOMAXPROCS"] = "2"
     return env
 
 
@@ -158,6 +160,19 @@ def _match_snapshots(snapshots: list[BackupMeta], clean_id: str) -> list[BackupM
     return [snap for snap in snapshots if snap.id.lower().startswith(target)]
 
 
+def _low_priority_prefix(enabled: bool) -> list[str]:
+    if not enabled:
+        return []
+    prefix: list[str] = []
+    ionice_bin = shutil.which("ionice")
+    if ionice_bin:
+        prefix.extend([ionice_bin, "-c", "3", "-t"])
+    nice_bin = shutil.which("nice")
+    if nice_bin:
+        prefix.extend([nice_bin, "-n", "15"])
+    return prefix
+
+
 def _run_restic(
     args: list[str],
     cfg: AppConfig,
@@ -166,10 +181,12 @@ def _run_restic(
     repository: str | None = None,
     cwd: Path | None = None,
     check: bool = True,
+    low_priority: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     restic_bin = _require_restic()
     env = _restic_env(cfg, secrets, repository=repository)
-    cmd = [restic_bin, *args]
+    prefix = _low_priority_prefix(low_priority and cfg.backup.low_priority)
+    cmd = [*prefix, restic_bin, *args]
     try:
         proc = subprocess.run(
             cmd,
@@ -369,7 +386,7 @@ def restic_backup(
 
         primary_exc: BaseException | None = None
         try:
-            proc = _run_restic(args, cfg, secrets, cwd=p.data_dir)
+            proc = _run_restic(args, cfg, secrets, cwd=p.data_dir, low_priority=True)
             summary = _parse_backup_summary(proc.stdout)
             raw_snap_id = summary.get("snapshot_id")
             if not isinstance(raw_snap_id, str) or not raw_snap_id.strip():
@@ -594,7 +611,7 @@ def restic_prune(
             seen_labels.add(sanitized)
             args.extend(["--keep-tag", f"label:{sanitized}"])
 
-    proc = _run_restic(args, cfg, secrets)
+    proc = _run_restic(args, cfg, secrets, low_priority=True)
     parsed = _parse_leading_json(proc.stdout)
 
     removed: list[str] = []
@@ -626,7 +643,7 @@ def restic_check(
 
     errors: list[str] = []
     repo_ok = False
-    proc = _run_restic(["check"], cfg, secrets, check=False)
+    proc = _run_restic(["check"], cfg, secrets, check=False, low_priority=True)
     if proc.returncode == 0:
         repo_ok = True
     else:
