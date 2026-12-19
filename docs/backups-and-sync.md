@@ -42,8 +42,8 @@ FoundryVTT v11+ stores worlds, actors, journals, and module settings inside **Le
     foundryctl backup create --label pre-session
     ```
 
-    !!! tip "Session Integration"
-        `foundryctl session start` and `foundryctl session end` automatically honor `backup.backend` (dispatching to `restic` or `tar` seamlessly).
+    !!! tip "Session Integration & 0ms Status Cache"
+        `foundryctl session start` and `foundryctl session end` automatically honor `backup.backend` (dispatching to `restic` or `tar` seamlessly). Restic snapshot counts and latest timestamps are cached atomically (`0600`) in `~/.local/state/foundryctl/restic-backups-summary.json` whenever `restic` runs (`backup`, `list`, `prune`, `verify`, `doctor`), so `foundryctl status` reports restic backup summaries in 0ms without spawning `restic`.
 
 ---
 

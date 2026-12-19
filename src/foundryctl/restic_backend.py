@@ -22,8 +22,8 @@ from foundryctl.backups import (
     create_backup,
 )
 from foundryctl.errors import BackupError
-from foundryctl.models import AppConfig, BackupMeta
-from foundryctl.paths import FoundryPaths, get_paths, stack_lock, utc_now_iso
+from foundryctl.models import AppConfig, BackupMeta, BackupsSummary
+from foundryctl.paths import FoundryPaths, atomic_write_json, get_paths, stack_lock, utc_now_iso
 from foundryctl.podman import get_image_digests, get_server_status, start_stack, stop_stack
 from foundryctl.secrets import redact
 
@@ -149,6 +149,123 @@ def _parse_leading_json(text: str) -> Any:
             except json.JSONDecodeError:
                 continue
     return None
+
+
+def write_restic_summary_cache(
+    cfg: AppConfig,
+    paths: FoundryPaths | None,
+    snapshots: list[BackupMeta],
+    *,
+    count: int | None = None,
+) -> BackupsSummary:
+    """Atomically write 0600 restic backup summary cache for 0ms status reads."""
+    p = paths or get_paths()
+    effective_count = len(snapshots) if count is None else max(0, int(count))
+    latest = snapshots[0] if snapshots and effective_count > 0 else None
+    summary = BackupsSummary(
+        count=effective_count,
+        last_backup_at=latest.created_at if latest else None,
+        last_backup_id=latest.id if latest else None,
+    )
+    payload: dict[str, Any] = {
+        "repository": cfg.backup.restic_repository,
+        "count": summary.count,
+        "last_backup_at": summary.last_backup_at,
+        "last_backup_id": summary.last_backup_id,
+        "updated_at": utc_now_iso(),
+    }
+    p.ensure_dirs()
+    atomic_write_json(p.restic_summary_cache_file, payload, mode=0o600)
+    return summary
+
+
+def read_restic_summary_cache(
+    cfg: AppConfig,
+    paths: FoundryPaths | None = None,
+) -> BackupsSummary | None:
+    """Read cached restic backup summary in 0ms; return None if missing, malformed, or repo changed."""
+    repo = cfg.backup.restic_repository
+    if not repo:
+        return None
+    p = paths or get_paths()
+    cache_file = p.restic_summary_cache_file
+    if not cache_file.exists():
+        return None
+    try:
+        raw = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("repository") != repo:
+        return None
+    count = raw.get("count")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        return None
+    last_backup_at = raw.get("last_backup_at")
+    last_backup_id = raw.get("last_backup_id")
+    if last_backup_at is not None and not isinstance(last_backup_at, str):
+        return None
+    if last_backup_id is not None and not isinstance(last_backup_id, str):
+        return None
+    return BackupsSummary(
+        count=count,
+        last_backup_at=last_backup_at,
+        last_backup_id=last_backup_id,
+    )
+
+
+def _parse_snapshot_items(items: list[Any]) -> list[BackupMeta]:
+    """Parse raw restic snapshot dicts into BackupMeta entries normalized to UTC, sorted newest-first."""
+    sortable: list[tuple[datetime, str, BackupMeta]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id") or item.get("short_id")
+        if not isinstance(raw_id, str):
+            continue
+        try:
+            snap_id = _validate_snapshot_id(raw_id)
+        except BackupError:
+            continue
+
+        tags = [str(t) for t in (item.get("tags") or []) if isinstance(t, str)]
+        scope: Literal["full", "world-only"] = "world-only" if "scope:world-only" in tags else "full"
+        pinned = "pinned" in tags
+        label: str | None = None
+        for tag in tags:
+            if tag.startswith("label:") and len(tag) > len("label:"):
+                label = tag[len("label:") :]
+                break
+
+        dt_utc, created_at = _parse_rfc3339_utc(str(item.get("time") or ""))
+        summary_block = item.get("summary")
+        if isinstance(summary_block, dict):
+            size_bytes = int(
+                summary_block.get("total_bytes_processed")
+                or summary_block.get("data_added")
+                or 0
+            )
+        else:
+            size_bytes = int(item.get("size_bytes") or 0)
+
+        meta = BackupMeta(
+            id=snap_id,
+            created_at=created_at,
+            label=label,
+            filename=f"restic:{snap_id}",
+            size_bytes=size_bytes,
+            sha256="",
+            foundry_version=None,
+            pinned=pinned,
+            compression="auto",
+            scope=scope,
+            backend="restic",
+        )
+        sortable.append((dt_utc or _EPOCH_MIN, snap_id, meta))
+
+    sortable.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
+    return [entry[2] for entry in sortable]
 
 
 def _match_snapshots(snapshots: list[BackupMeta], clean_id: str) -> list[BackupMeta]:
@@ -420,7 +537,7 @@ def restic_backup(
         if warnings is not None:
             warnings.extend(backup_warnings)
 
-        return BackupMeta(
+        meta = BackupMeta(
             id=snapshot_id,
             created_at=utc_now_iso(),
             label=sanitized_label,
@@ -435,6 +552,17 @@ def restic_backup(
             scope=scope,
             backend="restic",
         )
+        existing_cache = read_restic_summary_cache(cfg, p)
+        if existing_cache is not None:
+            new_count = (
+                existing_cache.count
+                if existing_cache.last_backup_id == meta.id
+                else existing_cache.count + 1
+            )
+        else:
+            new_count = 1
+        write_restic_summary_cache(cfg, p, [meta], count=new_count)
+        return meta
 
 
 def restic_snapshots(
@@ -443,9 +571,11 @@ def restic_snapshots(
     secrets: dict[str, str] | None = None,
 ) -> list[BackupMeta]:
     """List foundryctl-tagged restic snapshots normalized to UTC and sorted newest-first."""
+    p = paths or get_paths()
     proc = _run_restic(["snapshots", "--json", "--tag", "foundryctl"], cfg, secrets)
     raw_text = proc.stdout.strip()
     if not raw_text or raw_text == "null":
+        write_restic_summary_cache(cfg, p, [])
         return []
     try:
         parsed = json.loads(raw_text)
@@ -453,57 +583,12 @@ def restic_snapshots(
         raise BackupError(f"Failed parsing JSON from `restic snapshots --json`: {exc}") from exc
 
     if not isinstance(parsed, list):
+        write_restic_summary_cache(cfg, p, [])
         return []
 
-    sortable: list[tuple[datetime, str, BackupMeta]] = []
-    for item in parsed:
-        if not isinstance(item, dict):
-            continue
-        raw_id = item.get("id") or item.get("short_id")
-        if not isinstance(raw_id, str):
-            continue
-        try:
-            snap_id = _validate_snapshot_id(raw_id)
-        except BackupError:
-            continue
-
-        tags = [str(t) for t in (item.get("tags") or []) if isinstance(t, str)]
-        scope: Literal["full", "world-only"] = "world-only" if "scope:world-only" in tags else "full"
-        pinned = "pinned" in tags
-        label: str | None = None
-        for tag in tags:
-            if tag.startswith("label:") and len(tag) > len("label:"):
-                label = tag[len("label:") :]
-                break
-
-        dt_utc, created_at = _parse_rfc3339_utc(str(item.get("time") or ""))
-        summary_block = item.get("summary")
-        if isinstance(summary_block, dict):
-            size_bytes = int(
-                summary_block.get("total_bytes_processed")
-                or summary_block.get("data_added")
-                or 0
-            )
-        else:
-            size_bytes = int(item.get("size_bytes") or 0)
-
-        meta = BackupMeta(
-            id=snap_id,
-            created_at=created_at,
-            label=label,
-            filename=f"restic:{snap_id}",
-            size_bytes=size_bytes,
-            sha256="",
-            foundry_version=None,
-            pinned=pinned,
-            compression="auto",
-            scope=scope,
-            backend="restic",
-        )
-        sortable.append((dt_utc or _EPOCH_MIN, snap_id, meta))
-
-    sortable.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
-    return [entry[2] for entry in sortable]
+    result = _parse_snapshot_items(parsed)
+    write_restic_summary_cache(cfg, p, result)
+    return result
 
 
 def _count_staged_entries(staging_dir: Path) -> int:
@@ -613,17 +698,55 @@ def restic_prune(
 
     proc = _run_restic(args, cfg, secrets, low_priority=True)
     parsed = _parse_leading_json(proc.stdout)
+    p = paths or get_paths()
 
     removed: list[str] = []
+    has_keep_field = False
+    kept_raw: list[Any] = []
     if isinstance(parsed, list):
         for group in parsed:
             if not isinstance(group, dict):
                 continue
+            if "keep" in group:
+                has_keep_field = True
+                if isinstance(group.get("keep"), list):
+                    kept_raw.extend(group["keep"])
             for item in group.get("remove") or []:
                 if isinstance(item, dict):
                     snap_id = item.get("id") or item.get("short_id")
                     if isinstance(snap_id, str) and snap_id:
                         removed.append(snap_id.lower())
+
+    if has_keep_field:
+        kept_metas = _parse_snapshot_items(kept_raw)
+        write_restic_summary_cache(cfg, p, kept_metas)
+    elif parsed == [] or proc.stdout.strip() in {"", "null"}:
+        write_restic_summary_cache(cfg, p, [])
+    elif removed:
+        existing_cache = read_restic_summary_cache(cfg, p)
+        if existing_cache is not None:
+            remaining = max(0, existing_cache.count - len(removed))
+            last_id = (existing_cache.last_backup_id or "").lower()
+            latest_was_removed = bool(
+                last_id and any(last_id.startswith(r) or r.startswith(last_id) for r in removed)
+            )
+            still_has_latest = bool(remaining > 0 and last_id and not latest_was_removed)
+            cached_metas = (
+                [
+                    BackupMeta(
+                        id=existing_cache.last_backup_id or "",
+                        created_at=existing_cache.last_backup_at or "",
+                        filename=f"restic:{existing_cache.last_backup_id}",
+                        size_bytes=0,
+                        sha256="",
+                        backend="restic",
+                    )
+                ]
+                if still_has_latest
+                else []
+            )
+            write_restic_summary_cache(cfg, p, cached_metas, count=remaining)
+
     return removed
 
 

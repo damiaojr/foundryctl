@@ -135,15 +135,17 @@ foundryctl modules enable <id> | disable <id>        # Respects Foundry v11+ Lev
 
 foundryctl systems list | install <url> | update --all [--check] [--force] | remove <id> --yes
 
-# Media Bandwidth Audit (flags oversized images/audio/video & estimates remote player transfer times)
+# Media Bandwidth Audit & Cloudflare R2 Free-Tier Offload
 foundryctl assets audit [--min-mb 2] [--top 20] [--upload-mbps 10]
+foundryctl assets setup-r2 [--account-id <id> --bucket <name> --access-key-id <id> --secret-key-stdin]
+foundryctl assets sync-r2 [--subdir ddb-images] [--dry-run] [--bwlimit 10M]
 ```
 
 ## Security & SRE Highlights
 
-- **Podman Secrets (`0400`) & Secret Hygiene**: Secrets live in `~/.config/foundryctl/secrets.env` (`0600`) and are synced into Podman via stdin and mounted strictly at `0400` inside containers — never passed as CLI `-e` arguments. Logs, errors, and JSON payloads are recursively redacted (raw, URL-encoded, and JSON-escaped). Public tunnel exposure is blocked unless `FOUNDRY_ADMIN_KEY` or `Config/admin.txt` is configured (or `--allow-unprotected` is explicitly passed).
+- **Podman Secrets (`0400`) & Secret Hygiene**: Secrets live in `~/.config/foundryctl/secrets.env` (`0600`) and are synced into Podman via stdin and mounted strictly at `0400` inside containers (including `/run/secrets/aws.json` for Cloudflare R2 S3 offload) — never passed as CLI `-e` arguments. Logs, errors, and JSON payloads are recursively redacted (raw, URL-encoded, and JSON-escaped). Public tunnel exposure is blocked unless `FOUNDRY_ADMIN_KEY` or `Config/admin.txt` is configured (or `--allow-unprotected` is explicitly passed).
 - **Container Hardening & Resource Quotas**: Rootless Podman pod (`--userns=keep-id`) bound to `127.0.0.1:<port>`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--read-only` on the tunnel container, automatic Node.js V8 heap capping (`NODE_OPTIONS=--max-old-space-size`), optional `--cpus` & `GOMAXPROCS` limits, and one-command hardware presets (`foundryctl config profile low-spec | balanced | server`).
-- **Low-Spec / Old-Laptop Friendly**: Zero-churn idle watchdog (`foundryctl stop` stops watchdog by default; idle stopped ticks perform zero `podman` forks and zero SSD writes with `>=60s` backoff), `ionice -c 3 -t` / `nice -n 15` low-priority `restic` & `rclone` background jobs (`backup.low_priority = true`), and `wifi_power_save` diagnostics in `foundryctl doctor`.
+- **Low-Spec / Old-Laptop Friendly**: Zero-churn idle watchdog (`foundryctl stop` stops watchdog by default; idle stopped ticks perform zero `podman` forks and zero SSD writes with `>=60s` backoff), 0ms cached restic backup summaries (`restic-backups-summary.json`), `ionice -c 3 -t` / `nice -n 15` low-priority `restic` & `rclone` background jobs (`backup.low_priority = true`), and `wifi_power_save` diagnostics in `foundryctl doctor`.
 - **Strict Filesystem Permissions & Locking**: XDG config/state/runtime directories are `0700`, sensitive state/diagnosis/secret files are `0600`, writes are atomic, and concurrent stack/watchdog mutations are serialized with `fcntl` locks.
 - **Sleep Inhibition (`systemd-inhibit`)**: Prevents laptop suspend/idle while FoundryVTT is running (`server.inhibit_sleep = true`), verified by PID + `/proc/<pid>/stat` starttime on teardown.
 - **Persistent Watchdog (`systemd --user`)**: Runs via `foundryctl-watchdog.service` (with detached subprocess fallback via `--no-systemd`), featuring startup/wake grace periods (`watchdog.startup_grace_seconds`, `watchdog.wake_grace_seconds`), exponential-backoff restarts (`watchdog.max_restarts`), optional idle auto-stop with pre-stop backup (`watchdog.idle_stop_minutes`, `watchdog.idle_stop_backup`), and laptop low-battery auto-stop protection (`watchdog.low_battery_percent`).

@@ -27,6 +27,8 @@ SAFE_SIZE_RE = re.compile(r"^[1-9][0-9]*[bkmgBKMG]?$")
 _MEM_LIMIT_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(b|k|kb|kib|m|mb|mib|g|gb|gib)?\s*$", re.IGNORECASE)
 RCLONE_REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*:.+")
 RCLONE_BWLIMIT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?[kKmMgG]?$")
+SAFE_R2_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{6,61}[A-Za-z0-9])$")
+SAFE_R2_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 
 
 def _validate_rclone_remote_str(value: str) -> str:
@@ -359,6 +361,82 @@ class AgentConfig(BaseModel):
         return cleaned
 
 
+class AssetsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    r2_account_id: str | None = None
+    r2_bucket: str | None = None
+    r2_prefix: str = ""
+
+    @field_validator("r2_account_id", mode="before")
+    @classmethod
+    def _validate_r2_account_id(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        if isinstance(v, bool) or not isinstance(v, str):
+            raise ValueError(f"assets.r2_account_id must be a string; got {type(v).__name__}")
+        if any(ord(c) < 32 or ord(c) == 127 for c in v):
+            raise ValueError(
+                f"assets.r2_account_id must not contain newlines or control characters; got {v!r}"
+            )
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        if cleaned.startswith("-") or not SAFE_R2_ACCOUNT_ID_RE.match(cleaned):
+            raise ValueError(
+                f"assets.r2_account_id must be a valid 8-63 character RFC 1123 DNS label "
+                f"([A-Za-z0-9-], starting/ending alphanumeric, no '_' or whitespace); got {v!r}"
+            )
+        return cleaned
+
+    @field_validator("r2_bucket", mode="before")
+    @classmethod
+    def _validate_r2_bucket(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        if isinstance(v, bool) or not isinstance(v, str):
+            raise ValueError(f"assets.r2_bucket must be a string; got {type(v).__name__}")
+        if any(ord(c) < 32 or ord(c) == 127 for c in v):
+            raise ValueError(
+                f"assets.r2_bucket must not contain newlines or control characters; got {v!r}"
+            )
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        if ".." in cleaned or not SAFE_R2_BUCKET_RE.match(cleaned):
+            raise ValueError(
+                f"assets.r2_bucket must be a valid lowercase S3/R2 bucket name "
+                f"(3-63 chars, [a-z0-9.-], no '..'); got {v!r}"
+            )
+        return cleaned
+
+    @field_validator("r2_prefix", mode="before")
+    @classmethod
+    def _validate_r2_prefix(cls, v: Any) -> str:
+        if v is None:
+            return ""
+        if isinstance(v, bool) or not isinstance(v, str):
+            raise ValueError(f"assets.r2_prefix must be a string; got {type(v).__name__}")
+        if any(ord(c) < 32 or ord(c) == 127 for c in v):
+            raise ValueError(
+                f"assets.r2_prefix must not contain newlines or control characters; got {v!r}"
+            )
+        cleaned = v.strip()
+        if not cleaned:
+            return ""
+        if cleaned.startswith("/") or cleaned.startswith("-") or "\\" in cleaned:
+            raise ValueError(
+                f"assets.r2_prefix must be a safe relative prefix without leading '/', leading '-', or '\\'; got {v!r}"
+            )
+        normalized = cleaned.removesuffix("/")
+        segments = normalized.split("/")
+        if any(seg in {"", ".", ".."} or seg.strip() in {"", ".", ".."} for seg in segments):
+            raise ValueError(
+                f"assets.r2_prefix must not contain empty ('//'), '.', or '..' path segments; got {v!r}"
+            )
+        return normalized
+
+
 class AppConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -367,6 +445,7 @@ class AppConfig(BaseModel):
     backup: BackupConfig = Field(default_factory=BackupConfig)
     watchdog: WatchdogConfig = Field(default_factory=WatchdogConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
+    assets: AssetsConfig = Field(default_factory=AssetsConfig)
 
     @model_validator(mode="after")
     def _validate_cross_fields(self) -> "AppConfig":

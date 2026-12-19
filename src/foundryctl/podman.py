@@ -36,6 +36,7 @@ FOUNDRY_SECRET_KEYS = (
 )
 FOUNDRY_PODMAN_SECRET_NAME = "foundryctl-foundry-secrets"
 TUNNEL_PODMAN_SECRET_NAME = "foundryctl-tunnel-token"
+AWS_CONFIG_SECRET_NAME = "foundryctl-aws-config"
 FOUNDRY_SECRET_JSON_MAP: tuple[tuple[str, str], ...] = (
     ("FOUNDRY_USERNAME", "foundry_username"),
     ("FOUNDRY_PASSWORD", "foundry_password"),
@@ -751,7 +752,7 @@ def remove_podman_secrets(secrets: dict[str, str] | None = None) -> None:
     """Remove managed foundryctl Podman secrets if present."""
     if not shutil.which("podman"):
         return
-    for secret_name in (FOUNDRY_PODMAN_SECRET_NAME, TUNNEL_PODMAN_SECRET_NAME):
+    for secret_name in (FOUNDRY_PODMAN_SECRET_NAME, TUNNEL_PODMAN_SECRET_NAME, AWS_CONFIG_SECRET_NAME):
         _run_podman(["secret", "rm", "--ignore", secret_name], check=False, timeout=15, secrets=secrets)
 
 
@@ -1012,9 +1013,29 @@ def _build_tunnel_run_cmd(cfg: AppConfig) -> list[str]:
     raise TunnelError(f"Cannot build tunnel container command for mode={cfg.tunnel.mode!r}.")
 
 
+def _build_r2_aws_config(cfg: AppConfig, secrets: dict[str, str]) -> dict[str, Any] | None:
+    """Build FoundryVTT v13/v14 S3/R2 aws.json payload when R2 config and secrets are complete."""
+    account_id = cfg.assets.r2_account_id
+    bucket = cfg.assets.r2_bucket
+    access_key = secrets.get("R2_ACCESS_KEY_ID")
+    secret_key = secrets.get("R2_SECRET_ACCESS_KEY")
+    if not (account_id and bucket and access_key and secret_key):
+        return None
+    return {
+        "region": "auto",
+        "endpoint": f"https://{account_id}.r2.cloudflarestorage.com",
+        "forcePathStyle": True,
+        "credentials": {
+            "accessKeyId": access_key,
+            "secretAccessKey": secret_key,
+        },
+        "buckets": [bucket],
+    }
+
+
 def sync_podman_secrets(cfg: AppConfig, secrets: dict[str, str]) -> dict[str, bool]:
     """Atomically create/replace Podman secrets via stdin so secret values never hit CLI argv or env files."""
-    synced = {"foundry": False, "tunnel": False}
+    synced = {"foundry": False, "tunnel": False, "aws": False}
 
     foundry_payload: dict[str, str] = {}
     for env_key, json_key in FOUNDRY_SECRET_JSON_MAP:
@@ -1035,6 +1056,20 @@ def sync_podman_secrets(cfg: AppConfig, secrets: dict[str, str]) -> dict[str, bo
         _run_podman(["secret", "rm", "--ignore", FOUNDRY_PODMAN_SECRET_NAME], check=False, timeout=15, secrets=secrets)
 
     synced["tunnel"] = _sync_tunnel_podman_secret(cfg, secrets)
+
+    aws_payload = _build_r2_aws_config(cfg, secrets)
+    if aws_payload is not None:
+        _run_podman(
+            ["secret", "create", "--replace", AWS_CONFIG_SECRET_NAME, "-"],
+            check=True,
+            timeout=15,
+            secrets=secrets,
+            input_text=json.dumps(aws_payload),
+        )
+        synced["aws"] = True
+    else:
+        _run_podman(["secret", "rm", "--ignore", AWS_CONFIG_SECRET_NAME], check=False, timeout=15, secrets=secrets)
+
     return synced
 
 
@@ -1132,9 +1167,9 @@ def _start_stack_locked(
         _remove_container_if_exists(cfg.server.tunnel_container_name, secrets)
         _remove_container_if_exists(cfg.server.container_name, secrets)
 
-    synced_secrets = sync_podman_secrets(cfg, secrets)
     pod_created = False
     try:
+        synced_secrets = sync_podman_secrets(cfg, secrets)
         publish_spec = f"{cfg.server.host}:{cfg.server.port}:30000"
         pod_create_cmd = [
             "pod",
@@ -1214,6 +1249,18 @@ def _start_stack_locked(
                     "--secret",
                     (
                         f"{FOUNDRY_PODMAN_SECRET_NAME},type=mount,target=/run/secrets/config.json,"
+                        f"mode=0400,uid={os.getuid()},gid={os.getgid()}"
+                    ),
+                ]
+            )
+        if synced_secrets.get("aws"):
+            server_cmd.extend(
+                [
+                    "-e",
+                    "FOUNDRY_AWS_CONFIG=/run/secrets/aws.json",
+                    "--secret",
+                    (
+                        f"{AWS_CONFIG_SECRET_NAME},type=mount,target=/run/secrets/aws.json,"
                         f"mode=0400,uid={os.getuid()},gid={os.getgid()}"
                     ),
                 ]

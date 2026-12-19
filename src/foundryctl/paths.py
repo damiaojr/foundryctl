@@ -93,6 +93,10 @@ class FoundryPaths:
         return self.state_dir / "rclone-sync.json"
 
     @property
+    def restic_summary_cache_file(self) -> Path:
+        return self.state_dir / "restic-backups-summary.json"
+
+    @property
     def stack_lock_file(self) -> Path:
         return self.runtime_dir / "stack.lock"
 

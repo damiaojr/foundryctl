@@ -8,8 +8,8 @@
 
 ### `0400` Podman Secrets & Secret Hygiene
 
-- Secrets (`FOUNDRY_USERNAME`, `FOUNDRY_PASSWORD`, `FOUNDRY_ADMIN_KEY`, `FOUNDRY_RELEASE_URL`, `CLOUDFLARE_TUNNEL_TOKEN`, `RESTIC_PASSWORD`) live exclusively in `~/.config/foundryctl/secrets.env` with strict **`0600`** permissions inside a **`0700`** directory.
-- On `start`, secrets are streamed into Podman via **stdin** (`podman secret create`) and mounted read-only at **`0400`** inside containers — never passed as `-e KEY=VALUE` command-line arguments (preventing exposure via `ps` or `podman inspect`).
+- Secrets (`FOUNDRY_USERNAME`, `FOUNDRY_PASSWORD`, `FOUNDRY_ADMIN_KEY`, `FOUNDRY_RELEASE_URL`, `CLOUDFLARE_TUNNEL_TOKEN`, `RESTIC_PASSWORD`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`) live exclusively in `~/.config/foundryctl/secrets.env` with strict **`0600`** permissions inside a **`0700`** directory.
+- On `start`, secrets are streamed into Podman via **stdin** (`podman secret create`) and mounted read-only at **`0400`** inside containers (including `/run/secrets/aws.json` via `FOUNDRY_AWS_CONFIG` when Cloudflare R2 offload is configured) — never passed as `-e KEY=VALUE` command-line arguments (preventing exposure via `ps` or `podman inspect`).
 - On `stop`, temporary Podman secrets are cleaned up automatically.
 - **Recursive Redaction**: logs (`foundryctl logs`), errors, diagnosis prompts, and `--json` outputs recursively scrub secret values in raw, URL-encoded, and JSON-escaped forms.
 - `foundryctl secrets status` reports presence booleans and auth mode (`credentials | release_url | local_cache | none`) — never secret values.
@@ -33,7 +33,7 @@ Both `foundryctl-server` and `foundryctl-tunnel` run inside a rootless Podman po
 ### Strict Filesystem Layout & Atomic Locking
 
 - XDG config, state, and runtime directories are created with **`0700`** permissions.
-- State files (`state.json`, `watchdog.json`, `agent.json`, `rclone-sync.json`, `last-diagnosis.json`, `last-diagnosis.md`) are written **atomically** (temp file + rename) at **`0600`**.
+- State files (`state.json`, `watchdog.json`, `agent.json`, `rclone-sync.json`, `restic-backups-summary.json`, `last-diagnosis.json`, `last-diagnosis.md`) are written **atomically** (temp file + rename) at **`0600`**.
 - Concurrent mutations are serialized via `fcntl` locks under `~/.local/state/foundryctl/run/`:
   - `stack.lock` — server/tunnel lifecycle & restores
   - `watchdog-state.lock` & `watchdog.lock` — supervisor state & single-instance guard

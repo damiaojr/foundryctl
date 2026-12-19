@@ -168,8 +168,15 @@ def list_backups(paths: FoundryPaths | None = None) -> list[BackupMeta]:
     return metas
 
 
-def get_backups_summary(paths: FoundryPaths | None = None) -> BackupsSummary:
-    """Return compact backup summary for canonical status payload."""
+def get_backups_summary(
+    paths: FoundryPaths | None = None,
+    config: AppConfig | None = None,
+) -> BackupsSummary:
+    """Return compact backup summary for canonical status payload (0ms cache for restic)."""
+    if config is not None and config.backup.backend == "restic":
+        from foundryctl.restic_backend import read_restic_summary_cache
+
+        return read_restic_summary_cache(config, paths) or BackupsSummary(count=0)
     backups = list_backups(paths)
     if not backups:
         return BackupsSummary(count=0, last_backup_at=None, last_backup_id=None)

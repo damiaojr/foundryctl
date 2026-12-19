@@ -13,7 +13,7 @@ You are assisting a Dungeon Master running **FoundryVTT** locally on Linux/Omarc
 2. **Use `--json` for structured reasoning**: Every `foundryctl` subcommand supports `--json` and returns deterministic JSON with clean exit codes (`0` = ok, non-zero = error JSON).
 3. **Protect secrets strictly**:
    - NEVER read, print, echo, or commit `~/.config/foundryctl/secrets.env`.
-   - Use `foundryctl secrets status --json` to check whether credentials/tokens (`FOUNDRY_*`, `CLOUDFLARE_TUNNEL_TOKEN`, `RESTIC_PASSWORD`) are configured (booleans only).
+   - Use `foundryctl secrets status --json` to check whether credentials/tokens (`FOUNDRY_*`, `CLOUDFLARE_TUNNEL_TOKEN`, `RESTIC_PASSWORD`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`) are configured (booleans only).
    - To guide the DM to configure secrets, tell them to run `foundryctl secrets set <KEY>` interactively (or via stdin/`--from-env`).
 4. **Backup before risky changes**: Before upgrades (`foundryctl upgrade`), restores (`foundryctl backup restore`), or major module/system changes, ensure a fresh backup exists (`foundryctl backup create --label pre-change --json`).
 5. **Respect Foundry v11+ LevelDB**: Never directly edit files inside `Data/worlds/<id>/data/settings/` (LevelDB). Use `foundryctl worlds`, `foundryctl modules`, and `foundryctl systems` commands, and direct the DM to Foundry's in-app **Manage Modules** UI when LevelDB applies.
@@ -63,6 +63,7 @@ You are assisting a Dungeon Master running **FoundryVTT** locally on Linux/Omarc
   - `backup.backend` (`tar` | `restic`), `backup.restic_repository`, `backup.compression` (`gzip` | `zstd`), `backup.retain`, `backup.stale_warning_days` (default `7`)
   - `server.cpu_limit`, `server.node_max_old_space_mb` (auto-defaults to 70% of `server.memory_limit` via `NODE_OPTIONS`), `tunnel.cpu_limit`, `tunnel.gomaxprocs`
   - `backup.rclone_remote` (`<remote>:<subdir>`), `backup.rclone_auto_sync` (default `false`), `backup.rclone_bwlimit` (e.g. `10M`, `500k`), `backup.low_priority` (default `true`; wraps `restic`/`rclone` with `ionice -c 3 -t` + `nice -n 15`, `GOMAXPROCS=2`, `--transfers 2`)
+  - `assets.r2_account_id`, `assets.r2_bucket`, `assets.r2_prefix` (Cloudflare R2 S3 asset offload; mounts `0400` `/run/secrets/aws.json` via `FOUNDRY_AWS_CONFIG`)
 
 ### Backups & Restore
 - `foundryctl backup create --label pre-session [--world-only] [--quiesce] [--pin] [--compression gzip|zstd] [--backend tar|restic] [--no-sync] --json` — Create a full or fast `--world-only` (`Config/` + `Data/worlds/`) snapshot, enforce retention pruning, and optionally auto-sync offsite via `rclone`.
@@ -86,6 +87,8 @@ You are assisting a Dungeon Master running **FoundryVTT** locally on Linux/Omarc
 - `foundryctl systems update [<system-id> | --all] [--check] [--no-backup] [--force] --json`
 - `foundryctl systems remove <system-id> --yes --json`
 - `foundryctl assets audit [--min-mb 2] [--top 20] [--upload-mbps 10] --json` — Scan `Data/` for oversized images, audio, and video assets, estimate remote player transfer times, and report optimization tips.
+- `foundryctl assets setup-r2 [--account-id <id> --bucket <name> --access-key-id <id> --secret-key-stdin] --json` — Configure Cloudflare R2 free-tier S3 offload (`assets.r2_*` + `0600` R2 secrets) and emit the Cloudflare R2 CORS JSON policy.
+- `foundryctl assets sync-r2 [--subdir ddb-images] [--dry-run] [--bwlimit <rate>] --json` — Copy `Data/<subdir>` to Cloudflare R2 via on-the-fly `rclone copy` env config (never deletes bucket files).
 
 ### Maintenance, Tunnel, Watchdog & Operator
 - `foundryctl version --json`

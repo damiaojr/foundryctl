@@ -6,6 +6,9 @@ All notable changes to `foundryctl` are documented here (mirrors root `CHANGELOG
 
 ### Added
 
+- **Cloudflare R2 Free-Tier Asset Offload** — `assets.r2_account_id`, `assets.r2_bucket`, `assets.r2_prefix`, `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` redacted secrets, `0400` Podman secret `/run/secrets/aws.json` (`FOUNDRY_AWS_CONFIG`), `foundryctl assets setup-r2` (CORS policy JSON + rollback safety), `foundryctl assets sync-r2` (on-the-fly `rclone copy`), and `assets_r2` doctor check.
+- **0ms Restic Backup Summary Cache** — Atomic `0600` `restic-backups-summary.json` cache refreshed by `restic` operations (with repo-mismatch invalidation) so `foundryctl status` reports restic counts in 0ms.
+- **Old-Laptop / Low-Spec Hardware Optimizations** — `foundryctl config profile <low-spec|balanced|server>`, automatic V8 heap capping (`NODE_OPTIONS`), `--cpus` / `GOMAXPROCS` limits, low-priority `ionice`/`nice` `restic` & `rclone` jobs, zero-churn idle watchdog, and `wifi_power_save` doctor check.
 - **Documentation Site & Auto-Generated CLI Reference** — MkDocs Material documentation site (`mkdocs.yml`, `docs/`), deterministic Typer CLI reference generator (`scripts/generate_cli_docs.py` with `--check` drift enforcement), and automated GitHub Pages deployment.
 - **Local-First `rclone` Offsite Sync** — `foundryctl backup sync` (`--remote`, `--dry-run`, `--pull --yes`, `--bwlimit`), `backup.rclone_remote`, `backup.rclone_auto_sync`, `backup.rclone_bwlimit`, dedicated `rclone.lock` isolation, root-remote and empty-source wipe protection, `rclone copy` disaster-recovery pulls, and automatic `restic`/`tar` dispatch inside `session start` and `session end`.
 - **Pluggable Restic Backend & Verification** — `foundryctl backup restic-init`, `--backend tar|restic`, fast `--world-only` snapshots, `--quiesce` cold snapshots, `--pin`, `--compression zstd`, `foundryctl backup verify`, and backup staleness checks (`backup.stale_warning_days`).

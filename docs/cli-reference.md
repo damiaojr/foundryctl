@@ -45,7 +45,7 @@ foundryctl [OPTIONS] COMMAND [ARGS]...
 | [`foundryctl agent`](#foundryctl-agent) | `start`, `open`, `stop`, `status`, `diagnose` | Control the Antigravity (agy) Gemini FoundryVTT operator. |
 | [`foundryctl skill`](#foundryctl-skill) | `install`, `path`, `print` | Manage the bundled Antigravity SKILL.md for foundryctl. |
 | [`foundryctl session`](#foundryctl-session) | `start`, `end`, `check` | One-command D&D session start and end workflows. |
-| [`foundryctl assets`](#foundryctl-assets) | `audit` | Audit FoundryVTT media assets and upload bandwidth impact. |
+| [`foundryctl assets`](#foundryctl-assets) | `audit`, `setup-r2`, `sync-r2` | Audit FoundryVTT media assets and offload media to Cloudflare R2. |
 
 ## Global Options
 
@@ -394,7 +394,7 @@ foundryctl secrets set [OPTIONS] KEY
 
 | Argument | Type | Default | Description |
 | --- | --- | --- | --- |
-| `KEY` | `text` | *required* | One of: FOUNDRY_USERNAME, FOUNDRY_PASSWORD, FOUNDRY_RELEASE_URL, FOUNDRY_ADMIN_KEY, FOUNDRY_LICENSE_KEY, CLOUDFLARE_TUNNEL_TOKEN, RESTIC_PASSWORD |
+| `KEY` | `text` | *required* | One of: FOUNDRY_USERNAME, FOUNDRY_PASSWORD, FOUNDRY_RELEASE_URL, FOUNDRY_ADMIN_KEY, FOUNDRY_LICENSE_KEY, CLOUDFLARE_TUNNEL_TOKEN, RESTIC_PASSWORD, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY |
 
 **Options**
 
@@ -1200,7 +1200,7 @@ foundryctl session check [OPTIONS]
 
 ## `foundryctl assets`
 
-Audit FoundryVTT media assets and upload bandwidth impact.
+Audit FoundryVTT media assets and offload media to Cloudflare R2.
 
 ```text
 foundryctl assets COMMAND [ARGS]...
@@ -1209,6 +1209,8 @@ foundryctl assets COMMAND [ARGS]...
 | Subcommand | Summary |
 | --- | --- |
 | [`foundryctl assets audit`](#foundryctl-assets-audit) | Scan FoundryVTT Data/ for heavy image, audio, and video assets that slow down remote player loads. |
+| [`foundryctl assets setup-r2`](#foundryctl-assets-setup-r2) | Guided setup for Cloudflare R2 free-tier S3 asset offload (mounts 0400 aws.json in FoundryVTT). |
+| [`foundryctl assets sync-r2`](#foundryctl-assets-sync-r2) | Copy a local FoundryVTT Data/&lt;subdir&gt; directory to Cloudflare R2 via rclone (never deletes bucket files). |
 
 ### `foundryctl assets audit`
 
@@ -1225,4 +1227,39 @@ foundryctl assets audit [OPTIONS]
 | `--min-mb` | `float (>=0.0)` | `2.0` | Minimum media file size (MiB) to flag as oversized. |
 | `--top` | `integer (1..500)` | `20` | Maximum number of largest oversized files to list. |
 | `--upload-mbps` | `float` | `10.0` | Assumed host upload bandwidth in Mbps for transfer estimates. |
+| `--json` | `flag` | `false` | Output JSON. |
+
+### `foundryctl assets setup-r2`
+
+Guided setup for Cloudflare R2 free-tier S3 asset offload (mounts 0400 aws.json in FoundryVTT).
+
+```text
+foundryctl assets setup-r2 [OPTIONS]
+```
+
+**Options**
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--account-id` | `text` | — | Cloudflare Account ID (32-char hex from the Cloudflare R2 dashboard). |
+| `--bucket` | `text` | — | Cloudflare R2 bucket name (lowercase S3 bucket rules). |
+| `--access-key-id` | `text` | — | Cloudflare R2 S3 API Token Access Key ID. |
+| `--secret-key-stdin` | `flag` | `false` | Read R2_SECRET_ACCESS_KEY non-interactively from stdin. |
+| `--json` | `flag` | `false` | Output JSON. |
+
+### `foundryctl assets sync-r2`
+
+Copy a local FoundryVTT Data/&lt;subdir&gt; directory to Cloudflare R2 via rclone (never deletes bucket files).
+
+```text
+foundryctl assets sync-r2 [OPTIONS]
+```
+
+**Options**
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `--subdir` | `text` | `ddb-images` | Relative subdirectory under Data/ to copy to Cloudflare R2 (default: ddb-images). |
+| `--dry-run` | `flag` | `false` | Preview files that would be copied without uploading. |
+| `--bwlimit` | `text` | — | Optional rclone upload bandwidth cap (e.g. 10M, 500k). |
 | `--json` | `flag` | `false` | Output JSON. |

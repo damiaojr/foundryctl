@@ -123,7 +123,7 @@ def refresh_status(
     tunnel = get_tunnel_status(config, secrets=secrets)
     watchdog = get_watchdog_status(config, p)
     agent = get_agent_status(config, p)
-    backups = get_backups_summary(p)
+    backups = get_backups_summary(p, config)
     overall = compute_overall_state(server, tunnel)
 
     payload = StatusPayload(
@@ -185,7 +185,7 @@ def read_cached_status(
         ),
         watchdog=get_watchdog_status(config, p),
         agent=get_agent_status(config, p),
-        backups=get_backups_summary(p),
+        backups=get_backups_summary(p, config),
         credentials_configured=bool(secret_info["configured"]),
     )
 
@@ -777,6 +777,35 @@ def run_doctor(cfg: AppConfig | None = None, paths: FoundryPaths | None = None) 
                             ),
                         )
                     )
+
+    # 5f. Cloudflare R2 asset offload prerequisites (only when r2_account_id or r2_bucket is configured)
+    if config.assets.r2_account_id or config.assets.r2_bucket:
+        missing_r2: list[str] = []
+        if not config.assets.r2_account_id:
+            missing_r2.append("assets.r2_account_id")
+        if not config.assets.r2_bucket:
+            missing_r2.append("assets.r2_bucket")
+        if not sec_status["keys"].get("R2_ACCESS_KEY_ID"):
+            missing_r2.append("R2_ACCESS_KEY_ID")
+        if not sec_status["keys"].get("R2_SECRET_ACCESS_KEY"):
+            missing_r2.append("R2_SECRET_ACCESS_KEY")
+        if missing_r2:
+            checks.append(
+                DoctorCheck(
+                    name="assets_r2",
+                    status="warn",
+                    message=f"Cloudflare R2 asset offload is incomplete; missing: {', '.join(missing_r2)}.",
+                    remediation="Run `foundryctl assets setup-r2` to finish configuring Cloudflare R2 credentials and bucket.",
+                )
+            )
+        else:
+            checks.append(
+                DoctorCheck(
+                    name="assets_r2",
+                    status="ok",
+                    message=f"Cloudflare R2 asset offload configured for bucket `{config.assets.r2_bucket}`.",
+                )
+            )
 
     # 6. Port availability (warn only if port is busy while server is stopped)
     srv = get_server_status(config, probe_health=False) if podman_ver else ServerStatus()

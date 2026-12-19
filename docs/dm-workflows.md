@@ -157,3 +157,23 @@ foundryctl assets audit --json
 - Classifies **images**, **audio**, and **video** files exceeding `--min-mb` (default `2.0` MiB).
 - Estimates per-player transfer times at your configured `--upload-mbps` (default `10.0` Mbps).
 - Prints actionable optimization tips (`WebP` for maps, `Opus/Ogg` for audio, `WebM` for animated scenes, or S3/Cloudflare R2 offloading).
+
+### Offloading Heavy Assets to Cloudflare R2 (Free Tier)
+
+To serve heavy battlemaps, tokens, and DDB Importer libraries from Cloudflare's edge instead of your home upload link (Cloudflare R2 offers 10 GB storage and zero egress fees):
+
+```bash
+# 1. Guided wizard: saves assets.r2_account_id / assets.r2_bucket, stores R2_ACCESS_KEY_ID & R2_SECRET_ACCESS_KEY (0600), and prints the R2 CORS JSON
+foundryctl assets setup-r2
+
+# 2. Preview and copy Data/ddb-images (or any Data/<subdir>) to R2 via rclone (never deletes existing bucket files)
+foundryctl assets sync-r2 --subdir ddb-images --dry-run
+foundryctl assets sync-r2 --subdir ddb-images
+
+# 3. Restart FoundryVTT to mount /run/secrets/aws.json (0400) via FOUNDRY_AWS_CONFIG
+foundryctl restart
+```
+
+- `foundryctl start` / `restart` streams the FoundryVTT v13/v14 S3 config (`region: "auto"`, `forcePathStyle: true`, `buckets: [...]`) into a `0400` Podman secret (`foundryctl-aws-config`) — credentials never touch disk inside `/data`.
+- `foundryctl assets sync-r2` configures `rclone` on the fly via environment variables (no manual `rclone config` needed), uses `rclone copy` with `ionice`/`nice` low-priority throttling when `backup.low_priority = true`, and rejects `..` or symlinked paths.
+- `foundryctl doctor` checks `assets_r2` whenever `assets.r2_account_id` or `assets.r2_bucket` is set.
