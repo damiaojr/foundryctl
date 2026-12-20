@@ -29,28 +29,32 @@ Three modes are supported via `tunnel.mode`:
 
     Best for ongoing campaigns where players bookmark a single permanent URL like `https://vtt.example.com`.
 
-    1. In the **Cloudflare Zero Trust Dashboard** → **Networks** → **Tunnels**, create a **Cloudflared** tunnel and copy the **Tunnel Token**.
-    2. Under **Public Hostname**, map `vtt.example.com` → Service Type **`HTTP`** → URL **`127.0.0.1:30000`**.
-    3. Run the guided `foundryctl` setup wizard:
+    1. In **Cloudflare Dashboard → Networks → Tunnels** (or **Zero Trust → Networks → Tunnels**), create a **Cloudflared** tunnel, click **Docker**, and copy the `eyJ...` token after `--token `.
+    2. Run `foundryctl tunnel setup-named` (or pass `--token-stdin` non-interactively) and start the stack so `cloudflared` connects and Cloudflare enables the **Continue** button:
 
-    ```bash
-    foundryctl tunnel setup-named
-    ```
+        ```bash
+        foundryctl tunnel setup-named
+        ```
 
-    Or non-interactively via stdin (tokens are never accepted as plain CLI flags so they never appear in `ps` or shell history):
+        Or non-interactively via stdin (tokens are never accepted as plain CLI flags so they never appear in `ps` or shell history):
 
-    ```bash
-    printf '%s\n' "$TOKEN" | foundryctl tunnel setup-named \
-      --hostname vtt.example.com \
-      --token-stdin
-    ```
+        ```bash
+        printf '%s\n' "$TOKEN" | foundryctl tunnel setup-named \
+          --hostname vtt.example.com \
+          --token-stdin
+        ```
 
-    4. Restart and verify external HTTPS + WebSocket reachability:
+        Then start (or restart) `foundryctl` so the tunnel establishes an edge connection:
 
-    ```bash
-    foundryctl restart
-    foundryctl session check
-    ```
+        ```bash
+        foundryctl start
+        ```
+
+    3. Click **Continue** in Cloudflare, add the **Published application route** (`vtt.example.com` → Service Type **`HTTP`** → URL **`http://127.0.0.1:30000`**), and verify external HTTPS + WebSocket reachability:
+
+        ```bash
+        foundryctl session check
+        ```
 
     `tunnel setup-named` validates the FQDN, stores `CLOUDFLARE_TUNNEL_TOKEN` inside `0600` `~/.config/foundryctl/secrets.env` (mounted into `cloudflared` via a `0400` Podman secret), sets `tunnel.mode = "named"` and `tunnel.hostname`, and runs `doctor`.
 
@@ -94,6 +98,9 @@ foundryctl tunnel restart
 ```
 
 Valid values: `"auto"` (default), `"http2"`, `"quic"`.
+
+!!! warning "Prefer `auto` (QUIC) Unless UDP `7844` Is Blocked"
+    `"auto"` (QUIC) is strongly recommended whenever UDP port `7844` is open. Forcing `"http2"` can cause `HTTP/2 INTERNAL_ERROR` stream resets on large Foundry bundles (such as `scripts/foundry.mjs`, ~1.7 MiB gzipped); use `"http2"` only on networks that strictly block UDP `7844`.
 
 ---
 
@@ -140,4 +147,6 @@ You can override this safeguard intentionally (for example, during initial testi
 | `tunnel.metrics_port` | `2000` | Loopback port for cloudflared's `--metrics` server (`1024..65535`). |
 | `tunnel.url_timeout_seconds` | `45` | Seconds to wait for tunnel readiness / Quick Tunnel URL (`5..300`). |
 | `tunnel.memory_limit` | `"256m"` | Container memory limit for `foundryctl-tunnel`. |
+| `tunnel.cpu_limit` | `null` | Optional CPU quota passed as `--cpus` to `foundryctl-tunnel` (e.g., `0.5` in `low-spec`). |
+| `tunnel.gomaxprocs` | `null` | Optional Go `GOMAXPROCS` cap for `cloudflared` (`1..32`, e.g., `1` in `low-spec`). |
 | `tunnel.pids_limit` | `128` | Max PIDs for `foundryctl-tunnel`. |

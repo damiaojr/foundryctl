@@ -163,7 +163,7 @@ foundryctl assets audit --json
 To serve heavy battlemaps, tokens, and DDB Importer libraries from Cloudflare's edge instead of your home upload link (Cloudflare R2 offers 10 GB storage and zero egress fees):
 
 ```bash
-# 1. Guided wizard: saves assets.r2_account_id / assets.r2_bucket, stores R2_ACCESS_KEY_ID & R2_SECRET_ACCESS_KEY (0600), and prints the R2 CORS JSON
+# 1. Guided wizard: saves assets.r2_account_id / assets.r2_bucket, stores R2_ACCESS_KEY_ID & R2_SECRET_ACCESS_KEY (0600), and prints borderless raw CORS JSON (auto-copied to clipboard)
 foundryctl assets setup-r2
 
 # 2. Preview and copy Data/ddb-images (or any Data/<subdir>) to R2 via rclone (never deletes existing bucket files)
@@ -174,6 +174,10 @@ foundryctl assets sync-r2 --subdir ddb-images
 foundryctl restart
 ```
 
+- `foundryctl assets setup-r2` prints borderless raw CORS JSON so it can be pasted cleanly into Cloudflare and auto-copies it to your clipboard (`wl-copy`/`xclip`, best-effort).
 - `foundryctl start` / `restart` streams the FoundryVTT v13/v14 S3 config (`region: "auto"`, `forcePathStyle: true`, `buckets: [...]`) into a `0400` Podman secret (`foundryctl-aws-config`) — credentials never touch disk inside `/data`.
 - `foundryctl assets sync-r2` configures `rclone` on the fly via environment variables (no manual `rclone config` needed), uses `rclone copy` with `ionice`/`nice` low-priority throttling when `backup.low_priority = true`, and rejects `..` or symlinked paths.
 - `foundryctl doctor` checks `assets_r2` whenever `assets.r2_account_id` or `assets.r2_bucket` is set.
+
+!!! tip "Public Access & Custom Domain"
+    `<account_id>.r2.cloudflarestorage.com` is the private S3 API endpoint used by FoundryVTT to upload and list files. For players' browsers to fetch assets directly, connect a **Custom Domain** (e.g. `assets.example.com`, which adds free full Cloudflare CDN caching) or enable the **Public Development URL** (`pub-*.r2.dev`) under **R2 → Bucket → Settings**.

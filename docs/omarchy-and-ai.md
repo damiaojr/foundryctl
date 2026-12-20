@@ -16,9 +16,9 @@ omarchy bar put anansi.foundryctl --section tray
 ### Highlights
 
 - Reads `foundryctl status --state-only --json` and `state.json` cleanly with zero blocking UI stalls.
-- Shows live status indicator (`running`, `starting`, `degraded`, `error`, `stopped`), active world, connected player count, and container RAM/CPU telemetry.
+- Shows live status indicator (`running`, `starting`, `degraded`, `error`, `stopped`), active world, connected player count, and container RAM/CPU telemetry (including high-memory `>=85%` warnings).
 - Surfaces active watchdog incidents (`active_incident`) and structured Gemini diagnosis headlines/actions right from the popup card.
-- One-click Start / Stop / Restart, Copy Invite URL, Open Local Foundry, Run Diagnosis, and Open Operator Terminal actions.
+- Quick actions for Start / Stop / Restart (with 2-click Stop/Restart safety confirmation to prevent accidental mid-session drops), Copy Invite URL, Open Local Foundry, Run Diagnosis, and Open Operator Terminal, localized in `en`, `pt-BR`, and `da` with RTL mirroring support.
 
 ---
 
@@ -92,7 +92,7 @@ foundryctl agent diagnose --json
 How `agent diagnose` works safely:
 
 1. **Redacted Evidence Snapshot** — gathers current `status`, `doctor` checks, redacted `server` and `tunnel` container logs, and a compact inventory of installed worlds, systems, modules, and the 3 most recent backups.
-2. **Read-Only Bounded Run** — invokes `agy -p --mode=plan --output-format json` with a strict timeout (`agent.diagnose_timeout_seconds`, default `90s`). It cannot mutate containers or files.
+2. **Read-Only Bounded Run** — pipes the redacted prompt via stdin to `agy --mode=plan --disable-slash-commands --input-format text --output-format json --print-timeout <N>s` (with `--json-schema` and automatic fallback if unsupported, keeping logs out of `/proc/<pid>/cmdline`) using `agent.diagnose_timeout_seconds` (default `90s`). It cannot mutate containers or files.
 3. **Structured Output & Persistence** — parses a structured `DiagnosisReport` (`status`: `healthy | degraded | critical | unknown`, `headline`, `root_cause`, `actions`) and atomically persists:
    - `~/.local/state/foundryctl/last-diagnosis.json` (`0600`)
    - `~/.local/state/foundryctl/last-diagnosis.md` (`0600`)
