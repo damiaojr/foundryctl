@@ -4,7 +4,7 @@ All notable changes to `foundryctl` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] — v0.2.0
+## v0.2.0 — 2026-12-20
 
 ### Added
 - **Cloudflare R2 Free-Tier Asset Offload**: Added `assets.*` config (`assets.r2_account_id`, `assets.r2_bucket`, `assets.r2_prefix`), `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` redacted secrets, zero-leak `0400` Podman secret mounting (`foundryctl-aws-config` -> `/run/secrets/aws.json` via `FOUNDRY_AWS_CONFIG`), `foundryctl assets setup-r2` (interactive or `--secret-key-stdin` with rollback & borderless auto-copied CORS policy JSON), `foundryctl assets sync-r2` (on-the-fly `rclone copy` env config with `rclone_lock`, low-priority throttling, and path/symlink safety), and `assets_r2` checks in `foundryctl doctor`.

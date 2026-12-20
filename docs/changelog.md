@@ -2,7 +2,7 @@
 
 All notable changes to `foundryctl` are documented here (mirrors root `CHANGELOG.md`).
 
-## Unreleased — `v0.2.0`
+## v0.2.0 — 2026-12-20
 
 ### Added
 

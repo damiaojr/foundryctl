@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "foundryctl"
-version = "0.1.0"
+version = "0.2.0"
 description = "Standalone Linux rootless Podman + Cloudflare Tunnel controller, watchdog, and Antigravity Gemini operator for FoundryVTT"
 readme = "README.md"
 license = { text = "MIT" }

@@ -177,7 +177,7 @@ def test_cli_backup_worlds_and_version(isolated_xdg: FoundryPaths, monkeypatch: 
 
     r_ver = runner.invoke(app, ["version", "--json"])
     assert r_ver.exit_code == 0
-    assert json.loads(r_ver.output)["foundryctl"] == "0.1.0"
+    assert json.loads(r_ver.output)["foundryctl"] == "0.2.0"
 
 
 def test_cli_doctor_url_copy_logs_watchdog_agent_and_upgrade(
